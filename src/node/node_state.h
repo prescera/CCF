@@ -15,6 +15,7 @@
 #include "ccf/node/configuration.h"
 #include "ccf/node/start_type.h"
 #include "ccf/pal/attestation_sev_snp.h"
+#include "ccf/pal/attestation_tdx.h"
 #include "ccf/pal/platform.h"
 #include "ccf/pal/snp_ioctl.h"
 #include "ccf/pal/uvm_endorsements.h"
@@ -1541,8 +1542,81 @@ namespace ccf
       }
     }
 
+    // Install the collateral configuration that every TDX quote this node
+    // generates or verifies is appraised against, and read the initdata
+    // document it was launched with.
+    void configure_tdx_attestation()
+    {
+      auto& attestation = config.attestation;
+      if (
+        !attestation.tdx_collateral_bundle_dir.has_value() ||
+        !attestation.tdx_collateral_syncer_pubkey.has_value())
+      {
+        // Refuse to start rather than start unverifiable. A TDX node with no
+        // collateral can produce a quote but cannot appraise one, including its
+        // own, so it would fail at launch anyway -- failing here says why.
+        throw std::logic_error(
+          "This node is running on Intel TDX, which requires "
+          "attestation.tdx_collateral_bundle_dir and "
+          "attestation.tdx_collateral_syncer_pubkey to be set");
+      }
+
+      ccf::pal::tdx::CollateralConfig collateral_config{
+        .bundle_dir = ccf::env::expand_envvars_in_path(
+          attestation.tdx_collateral_bundle_dir.value()),
+        .syncer_pubkey_hex = attestation.tdx_collateral_syncer_pubkey.value()};
+
+      if (attestation.tdx_policy_file.has_value())
+      {
+        const auto policy_file =
+          ccf::env::expand_envvars_in_path(attestation.tdx_policy_file.value());
+        collateral_config.policy_json = files::try_slurp_string(policy_file);
+        if (!collateral_config.policy_json.has_value())
+        {
+          throw std::logic_error(fmt::format(
+            "attestation.tdx_policy_file was set to {} but that file could not "
+            "be read",
+            policy_file));
+        }
+      }
+      else
+      {
+        LOG_INFO_FMT(
+          "Intel TDX: no attestation.tdx_policy_file set, using libcnap's "
+          "default policy (UpToDate and SwHardeningNeeded accepted on the "
+          "`standard` TCB channel, no grace windows)");
+      }
+
+      if (attestation.tdx_initdata_file.has_value())
+      {
+        const auto initdata_file = ccf::env::expand_envvars_in_path(
+          attestation.tdx_initdata_file.value());
+        attestation.environment.tdx_initdata =
+          files::try_slurp_string(initdata_file);
+        if (!attestation.environment.tdx_initdata.has_value())
+        {
+          throw std::logic_error(fmt::format(
+            "attestation.tdx_initdata_file was set to {} but that file could "
+            "not be read",
+            initdata_file));
+        }
+      }
+
+      LOG_INFO_FMT(
+        "Intel TDX: collateral bundle {}", collateral_config.bundle_dir);
+
+      ccf::pal::tdx::set_collateral_config(collateral_config);
+    }
+
     void initiate_quote_generation()
     {
+      // Collateral must be in place before the node generates or verifies its
+      // first quote.
+      if (ccf::pal::platform == ccf::pal::Platform::TDX)
+      {
+        configure_tdx_attestation();
+      }
+
       if (ccf::pal::platform == ccf::pal::Platform::SNP)
       {
         auto load_attestation_file = [](
@@ -1774,11 +1848,26 @@ namespace ccf
 
       config = config_;
       startup_inputs = resolve_startup_inputs(config, start_type);
-      if (config.sealing_recovery.has_value())
+      if (
+        config.sealing_recovery.has_value() &&
+        ccf::pal::platform != ccf::pal::Platform::SNP)
       {
-        CCF_ASSERT_FMT(
-          ccf::pal::platform == ccf::pal::Platform::SNP,
-          "Sealing ledger secrets is only supported on SEV-SNP platforms");
+        // A hard error rather than CCF_ASSERT, which compiles away under
+        // NDEBUG: a release build would otherwise accept the configuration and
+        // fail much later, inside the SEV-SNP key derivation, with a message
+        // that does not mention sealing.
+        //
+        // Sealing depends on SEV-SNP's hardware-derived key
+        // (SEV_SNP_GUEST_MSG_DERIVED_KEY), which is bound to the guest's
+        // measurement. Intel TDX exposes no counterpart: configfs-tsm offers
+        // report generation only, so there is nothing to derive a sealing key
+        // from inside the Trust Domain. On TDX, ledger secrets must be
+        // protected by a key released on attestation by an external key
+        // management service, rather than sealed locally.
+        throw std::logic_error(fmt::format(
+          "Sealing ledger secrets is only supported on SEV-SNP platforms, but "
+          "this node is running on {}",
+          nlohmann::json(ccf::pal::platform).get<std::string>()));
       }
       const auto now = std::chrono::system_clock::now();
       LOG_INFO_FMT("Startup host time: {}", now);
