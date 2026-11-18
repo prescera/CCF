@@ -1,0 +1,1 @@
+`ccf.crypto.digest` and `ccf.crypto.verifySignature` now accept SHA-384 and SHA-512, as their TypeScript typings already declared, so an application can verify the ES384 signatures that `ccf.crypto.sign` produces and that CCF's own COSE receipts carry.
