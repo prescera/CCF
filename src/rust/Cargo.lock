@@ -133,7 +133,7 @@ dependencies = [
 name = "ccf-rs"
 version = "0.1.0"
 dependencies = [
- "cnap-ffi",
+ "tav-ffi",
  "tee-attestation-verification-ffi",
 ]
 
@@ -156,112 +156,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "num-traits",
- "serde",
-]
-
-[[package]]
-name = "cnap"
-version = "0.1.0"
-dependencies = [
- "cnap-bind",
- "cnap-claims",
- "cnap-collateral",
- "cnap-policy",
- "cnap-types",
- "cnap-verify",
-]
-
-[[package]]
-name = "cnap-attest"
-version = "0.1.0"
-dependencies = [
- "cnap-bind",
- "cnap-types",
-]
-
-[[package]]
-name = "cnap-bind"
-version = "0.1.0"
-dependencies = [
- "cnap-types",
- "getrandom 0.3.4",
- "hex",
- "serde",
- "sha2",
- "subtle",
-]
-
-[[package]]
-name = "cnap-claims"
-version = "0.1.0"
-dependencies = [
- "cnap-types",
- "cnap-verify",
-]
-
-[[package]]
-name = "cnap-collateral"
-version = "0.1.0"
-dependencies = [
- "cnap-types",
- "cnap-verify",
- "ed25519-dalek",
- "hex",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "cnap-ffi"
-version = "0.1.0"
-dependencies = [
- "cnap",
- "cnap-attest",
- "cnap-collateral",
- "cnap-gpu",
- "serde_json",
-]
-
-[[package]]
-name = "cnap-gpu"
-version = "0.1.0"
-dependencies = [
- "cnap-types",
- "der 0.8.1",
- "hex",
- "ring",
- "serde",
- "sha2",
- "thiserror",
- "x509-cert",
-]
-
-[[package]]
-name = "cnap-policy"
-version = "0.1.0"
-dependencies = [
- "cnap-types",
- "serde",
-]
-
-[[package]]
-name = "cnap-types"
-version = "0.1.0"
-dependencies = [
- "hex",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "cnap-verify"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cnap-types",
- "dcap-qvl",
- "hex",
  "serde",
 ]
 
@@ -1206,6 +1100,112 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tav"
+version = "0.1.0"
+dependencies = [
+ "tav-bind",
+ "tav-claims",
+ "tav-collateral",
+ "tav-policy",
+ "tav-types",
+ "tav-verify",
+]
+
+[[package]]
+name = "tav-attest"
+version = "0.1.0"
+dependencies = [
+ "tav-bind",
+ "tav-types",
+]
+
+[[package]]
+name = "tav-bind"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "serde",
+ "sha2",
+ "subtle",
+ "tav-types",
+]
+
+[[package]]
+name = "tav-claims"
+version = "0.1.0"
+dependencies = [
+ "tav-types",
+ "tav-verify",
+]
+
+[[package]]
+name = "tav-collateral"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tav-types",
+ "tav-verify",
+]
+
+[[package]]
+name = "tav-ffi"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tav",
+ "tav-attest",
+ "tav-collateral",
+ "tav-gpu",
+]
+
+[[package]]
+name = "tav-gpu"
+version = "0.1.0"
+dependencies = [
+ "der 0.8.1",
+ "hex",
+ "ring",
+ "serde",
+ "sha2",
+ "tav-types",
+ "thiserror",
+ "x509-cert",
+]
+
+[[package]]
+name = "tav-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tav-types",
+]
+
+[[package]]
+name = "tav-types"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "tav-verify"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dcap-qvl",
+ "hex",
+ "serde",
+ "tav-types",
+]
 
 [[package]]
 name = "tee-attestation-verification-caci"

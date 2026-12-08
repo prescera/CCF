@@ -33,7 +33,7 @@ namespace ccf::pal::tdx
     // belongs in the node's configuration, not in the bundle.
     std::string syncer_pubkey_hex;
 
-    // A libcnap HardwarePolicy as JSON: accepted TCB statuses, the TCB channel
+    // A libtav HardwarePolicy as JSON: accepted TCB statuses, the TCB channel
     // (`standard` or `early`), advisory denylist, freshness grace windows.
     // Absent means the library's default policy, which accepts UpToDate and
     // SwHardeningNeeded on the `standard` channel with no grace anywhere.
@@ -59,7 +59,7 @@ namespace ccf::pal::tdx
   // TDX quote without one is an error, not an unverified pass.
   bool has_collateral_config();
 
-  // What libcnap concluded about a quote, in CCF's vocabulary.
+  // What libtav concluded about a quote, in CCF's vocabulary.
   //
   // A verdict is the audit trail behind a trust decision, so more than the two
   // values `verify_quote()` can return is carried here: the TCB appraisal and

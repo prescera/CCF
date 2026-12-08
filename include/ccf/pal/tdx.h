@@ -9,7 +9,7 @@
 namespace ccf::pal::tdx
 {
   // The kernel's TSM report interface (configfs-tsm), through which a guest
-  // asks for a quote. This is the same interface libcnap drives; CCF only ever
+  // asks for a quote. This is the same interface libtav drives; CCF only ever
   // probes for its presence here, and never reads or writes a report itself.
   static constexpr auto TSM_REPORT_ROOT = "/sys/kernel/config/tsm/report";
 

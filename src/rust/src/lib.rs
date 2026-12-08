@@ -3,8 +3,7 @@
 
 pub use tav_ffi;
 
-// `cnap-ffi` sets `[lib] name = "cnap"` so that C consumers link `libcnap.a`, hence
-// the crate is named `cnap` here rather than `cnap_ffi`. Re-exporting it is what
-// forces its `#[no_mangle] extern "C"` entry points to be retained in the staticlib;
-// without a reference the linker would drop the whole crate as unused.
-pub use cnap;
+// Our TDX verifier, named in Cargo.toml. Re-exporting it is what forces its
+// `#[no_mangle] extern "C"` entry points to be retained in the staticlib; without
+// a reference the linker would drop the whole crate as unused.
+pub use tdx_tav;
