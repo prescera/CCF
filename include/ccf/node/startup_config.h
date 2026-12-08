@@ -82,12 +82,12 @@ namespace ccf
       // Intel TDX. A signed collateral bundle on disk, plus the Ed25519 public
       // key its manifest is signed with. Unlike the SNP endorsements above,
       // these are not read into `environment` at startup: the bundle is a
-      // directory that libcnap loads and signature-checks itself, and the path
+      // directory that libtav loads and signature-checks itself, and the path
       // is passed through so a bundle republished by the syncer takes effect
       // without restarting the node.
       std::optional<std::string> tdx_collateral_bundle_dir = std::nullopt;
       std::optional<std::string> tdx_collateral_syncer_pubkey = std::nullopt;
-      // A libcnap HardwarePolicy as JSON. Absent means the built-in default
+      // A libtav HardwarePolicy as JSON. Absent means the built-in default
       // policy. Note the TCB channel lives in here, and is a deployment
       // decision that can flip a verdict on identical hardware.
       std::optional<std::string> tdx_policy_file = std::nullopt;

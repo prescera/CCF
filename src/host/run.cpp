@@ -339,7 +339,7 @@ namespace ccf
     else
     {
       LOG_INFO_FMT(
-        "Intel TDX: no attestation.tdx_policy_file set, using libcnap's "
+        "Intel TDX: no attestation.tdx_policy_file set, using libtav's "
         "default "
         "policy (UpToDate and SwHardeningNeeded accepted on the `standard` TCB "
         "channel, no grace windows)");

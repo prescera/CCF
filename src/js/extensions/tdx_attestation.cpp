@@ -82,7 +82,7 @@ namespace ccf::js::extensions
       auto r = jsctx.new_obj();
       JS_CHECK_EXC(r);
 
-      // Field names match what libcnap emits, so a release policy written
+      // Field names match what libtav emits, so a release policy written
       // against a verdict reads the same whether it came from here or from the
       // CLI.
       auto launch_measurement =

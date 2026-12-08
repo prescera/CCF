@@ -352,7 +352,7 @@ namespace ccf
 
   // Whether a joining TDX node's platform is current enough for the consortium.
   //
-  // Distinct from the appraisal libcnap already performed, which answers "is
+  // Distinct from the appraisal libtav already performed, which answers "is
   // this platform current according to Intel, under the policy *this node* was
   // configured with". This answers "is that good enough for this service",
   // using a floor the consortium set, so a node cannot admit itself by
