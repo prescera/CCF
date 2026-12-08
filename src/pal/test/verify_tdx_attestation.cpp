@@ -6,7 +6,7 @@
 // endorsements over the network; TDX collateral is supplied locally, so this
 // tool takes a bundle directory instead and needs no network at all.
 //
-// This exercises the whole verification half of the TDX path -- the libcnap
+// This exercises the whole verification half of the TDX path -- the libtav
 // link, the collateral configuration, the verdict parsing and the claim
 // extraction -- on a machine that is not itself a Trust Domain, which is where
 // quote *generation* would be needed.
@@ -44,7 +44,7 @@ int main(int argc, char** argv)
 
   std::string policy_file;
   app.add_option(
-    "--policy", policy_file, "Policy JSON file. Defaults to libcnap's default");
+    "--policy", policy_file, "Policy JSON file. Defaults to libtav's default");
 
   std::string expected_measurement;
   app.add_option(

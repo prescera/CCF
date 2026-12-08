@@ -46,7 +46,7 @@ with the quote. In an air-gapped deployment the bundle arrives over a data
 diode.
 
 ```bash
-cnap-cli bundle-build \
+tav-cli bundle-build \
   --collateral <FMSPC>=collateral-standard.json \
   --channel standard --out bundle --signing-key "$ED25519_HEX"
 ```

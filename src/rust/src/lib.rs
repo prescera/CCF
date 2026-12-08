@@ -3,8 +3,8 @@
 
 pub use cose_rs;
 
-// `cnap-ffi` sets `[lib] name = "cnap"` so that C consumers link `libcnap.a`, hence
-// the crate is named `cnap` here rather than `cnap_ffi`. Re-exporting it is what
+// `tav-ffi` sets `[lib] name = "tav"` so that C consumers link `libtav.a`, hence
+// the crate is named `tav` here rather than `tav_ffi`. Re-exporting it is what
 // forces its `#[no_mangle] extern "C"` entry points to be retained in the staticlib;
 // without a reference the linker would drop the whole crate as unused.
-pub use cnap;
+pub use tav;

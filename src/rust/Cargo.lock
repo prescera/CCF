@@ -137,7 +137,7 @@ dependencies = [
 name = "ccf-rs"
 version = "0.1.0"
 dependencies = [
- "cnap-ffi",
+ "tav-ffi",
  "cose-rs",
 ]
 
@@ -164,30 +164,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "cnap"
+name = "tav"
 version = "0.1.0"
 dependencies = [
- "cnap-bind",
- "cnap-claims",
- "cnap-collateral",
- "cnap-policy",
- "cnap-types",
- "cnap-verify",
+ "tav-bind",
+ "tav-claims",
+ "tav-collateral",
+ "tav-policy",
+ "tav-types",
+ "tav-verify",
 ]
 
 [[package]]
-name = "cnap-attest"
+name = "tav-attest"
 version = "0.1.0"
 dependencies = [
- "cnap-bind",
- "cnap-types",
+ "tav-bind",
+ "tav-types",
 ]
 
 [[package]]
-name = "cnap-bind"
+name = "tav-bind"
 version = "0.1.0"
 dependencies = [
- "cnap-types",
+ "tav-types",
  "getrandom 0.3.4",
  "hex",
  "serde",
@@ -196,19 +196,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "cnap-claims"
+name = "tav-claims"
 version = "0.1.0"
 dependencies = [
- "cnap-types",
- "cnap-verify",
+ "tav-types",
+ "tav-verify",
 ]
 
 [[package]]
-name = "cnap-collateral"
+name = "tav-collateral"
 version = "0.1.0"
 dependencies = [
- "cnap-types",
- "cnap-verify",
+ "tav-types",
+ "tav-verify",
  "ed25519-dalek",
  "hex",
  "serde",
@@ -217,21 +217,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "cnap-ffi"
+name = "tav-ffi"
 version = "0.1.0"
 dependencies = [
- "cnap",
- "cnap-attest",
- "cnap-collateral",
- "cnap-gpu",
+ "tav",
+ "tav-attest",
+ "tav-collateral",
+ "tav-gpu",
  "serde_json",
 ]
 
 [[package]]
-name = "cnap-gpu"
+name = "tav-gpu"
 version = "0.1.0"
 dependencies = [
- "cnap-types",
+ "tav-types",
  "der 0.8.1",
  "hex",
  "ring",
@@ -242,15 +242,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cnap-policy"
+name = "tav-policy"
 version = "0.1.0"
 dependencies = [
- "cnap-types",
+ "tav-types",
  "serde",
 ]
 
 [[package]]
-name = "cnap-types"
+name = "tav-types"
 version = "0.1.0"
 dependencies = [
  "hex",
@@ -259,11 +259,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "cnap-verify"
+name = "tav-verify"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cnap-types",
+ "tav-types",
  "dcap-qvl",
  "hex",
  "serde",
