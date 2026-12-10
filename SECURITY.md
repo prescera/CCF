@@ -1,3 +1,8 @@
+> **This repository is a fork maintained for Nautilus.** To report a security
+> problem in this fork or in Nautilus, email `<security email address>`
+> privately; do not open a public issue. Problems in the upstream project should
+> go to Microsoft, as described below.
+
 ## Security
 
 Microsoft takes the security of our software products and services seriously, which includes all source code repositories managed through our GitHub organizations, which include [Microsoft](https://github.com/Microsoft), [Azure](https://github.com/Azure), [DotNet](https://github.com/dotnet), [AspNet](https://github.com/aspnet), [Xamarin](https://github.com/xamarin), and [our GitHub organizations](https://opensource.microsoft.com/).
