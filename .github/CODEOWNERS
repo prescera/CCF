@@ -1,4 +1,41 @@
-# https://help.github.com/en/articles/about-code-owners
+# Changes to the trusted computing base in this fork: the attestation code
+# that decides which nodes may join a network, and the constitution and
+# deployment that go with it. A pull request touching these paths needs a
+# review from a code owner, and the two-person rule in SECURITY.md ("Changes
+# to the trusted computing base") applies to it.
+#
+# The upstream project's default owner (a Microsoft team) is not listed: it
+# does not exist in this fork's organisation.
 
-# Every review will request the CCF team as reviewer, unless a later match takes precedence
-* @Microsoft/ccf
+# Quote generation and verification (Intel TDX, AMD SEV-SNP, virtual).
+/src/pal/attestation*.cpp                           @saranggalada
+/src/pal/quote_generation.h                         @saranggalada
+/include/ccf/pal/attestation*.h                     @saranggalada
+/include/ccf/pal/tdx.h                              @saranggalada
+/include/ccf/pal/measurement.h                      @saranggalada
+/include/ccf/pal/report_data.h                      @saranggalada
+/src/rust/                                          @saranggalada
+
+# Node admission: measurements, config ids, host data, TCB policy.
+/src/node/quote.cpp                                 @saranggalada
+/src/node/node_state.h                              @saranggalada
+/src/node/rpc/node_frontend.h                       @saranggalada
+/src/node/gov/handlers/service_state.h              @saranggalada
+/src/service/internal_tables_access.h               @saranggalada
+/include/ccf/service/tables/tdx_*.h                 @saranggalada
+/include/ccf/service/tables/snp_measurements.h      @saranggalada
+/include/ccf/service/tables/host_data.h             @saranggalada
+/include/ccf/service/tables/virtual_measurements.h  @saranggalada
+/include/ccf/service/tables/uvm_endorsements.h      @saranggalada
+/src/host/run.cpp                                   @saranggalada
+
+# Attestation exposed to applications.
+/src/js/extensions/tdx_attestation.cpp              @saranggalada
+/src/js/extensions/snp_attestation.cpp              @saranggalada
+
+# The default constitution, and the TD deployment of a node.
+/samples/constitutions/                             @saranggalada
+/k8s-tdx/                                           @saranggalada
+
+# This file and the CI.
+/.github/                                           @saranggalada

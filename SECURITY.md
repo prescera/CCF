@@ -3,6 +3,17 @@
 > privately; do not open a public issue. Problems in the upstream project should
 > go to Microsoft, as described below.
 
+## Changes to the trusted computing base
+
+The paths in `.github/CODEOWNERS` decide which nodes may join a network and
+what their attestation proves. A pull request that touches them follows the
+two-person rule: someone other than its author reviews and approves it
+before it merges, and before an image built from it is measured and
+registered. While the project has a single maintainer, that review is a
+fresh, independent review recorded in the pull request, and the release
+notes say so. The rule is described in full in confidential-inference
+[CONTRIBUTING.md](https://github.com/prescera/confidential-inference/blob/main/CONTRIBUTING.md#changes-to-the-trusted-computing-base).
+
 ## Security
 
 Microsoft takes the security of our software products and services seriously, which includes all source code repositories managed through our GitHub organizations, which include [Microsoft](https://github.com/Microsoft), [Azure](https://github.com/Azure), [DotNet](https://github.com/dotnet), [AspNet](https://github.com/aspnet), [Xamarin](https://github.com/xamarin), and [our GitHub organizations](https://opensource.microsoft.com/).
