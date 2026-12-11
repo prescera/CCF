@@ -14,6 +14,7 @@
 #include "ccf/service/tables/tcb_verification.h"
 #include "ccf/service/tables/tdx_config_id.h"
 #include "ccf/service/tables/tdx_measurements.h"
+#include "ccf/service/tables/tdx_runtime_measurements.h"
 #include "ccf/service/tables/users.h"
 #include "ccf/service/tables/virtual_measurements.h"
 #include "ccf/tx.h"
@@ -873,6 +874,16 @@ namespace ccf
             "Unexpected quote format {} when trusting node code id", platform));
         }
       }
+    }
+
+    // The node that creates the service trusts its own (MRTD, RTMR1, RTMR2),
+    // as it trusts its own MRTD: otherwise a new service could not admit a
+    // second node built from the same image.
+    static void trust_node_tdx_runtime_measurements(
+      ccf::kv::Tx& tx, const std::string& key)
+    {
+      tx.wo<TdxRuntimeMeasurements>(Tables::NODE_TDX_RUNTIME_MEASUREMENTS)
+        ->put(key, CodeStatus::ALLOWED_TO_JOIN);
     }
 
     static void trust_node_tdx_config_id(

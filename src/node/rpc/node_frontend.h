@@ -12,6 +12,7 @@
 #include "ccf/node/quote.h"
 #include "ccf/odata_error.h"
 #include "ccf/pal/attestation.h"
+#include "ccf/pal/attestation_tdx.h"
 #include "ccf/service/reconfiguration_type.h"
 #include "ccf/version.h"
 #include "crypto/certs.h"
@@ -1675,6 +1676,29 @@ namespace ccf
               LOG_FAIL_FMT(
                 "Unable to extract configuration identity from Intel TDX "
                 "quote");
+            }
+            try
+            {
+              const auto key =
+                tdx_runtime_measurements_key(pal::tdx::verify(in.quote_info));
+              if (key.has_value())
+              {
+                InternalTablesAccess::trust_node_tdx_runtime_measurements(
+                  ctx.tx, key.value());
+              }
+              else
+              {
+                LOG_FAIL_FMT(
+                  "This node's Intel TDX quote does not carry all four RTMRs; "
+                  "no TDX node can join until governance registers a tuple");
+              }
+            }
+            catch (const std::exception& e)
+            {
+              LOG_FAIL_FMT(
+                "Unable to record this node's Intel TDX runtime measurements: "
+                "{}",
+                e.what());
             }
             // No UVM endorsements analogue: on Kata Confidential Containers the
             // guest image is the operator's own, so no vendor publishes signed

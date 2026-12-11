@@ -818,6 +818,26 @@ class Consortium:
         proposal = self.get_any_active_member().propose(remote_node, proposal_body)
         return self.vote_using_majority(remote_node, proposal, careful_vote)
 
+    def add_tdx_runtime_measurements(self, remote_node, measurement, rtmr1, rtmr2):
+        proposal_body, careful_vote = self.make_proposal(
+            "add_tdx_runtime_measurements",
+            measurement=measurement,
+            rtmr1=rtmr1,
+            rtmr2=rtmr2,
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def remove_tdx_runtime_measurements(self, remote_node, measurement, rtmr1, rtmr2):
+        proposal_body, careful_vote = self.make_proposal(
+            "remove_tdx_runtime_measurements",
+            measurement=measurement,
+            rtmr1=rtmr1,
+            rtmr2=rtmr2,
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
     def add_snp_uvm_endorsement(self, remote_node, did, feed, svn):
         proposal_body, careful_vote = self.make_proposal(
             "add_snp_uvm_endorsement", did=did, feed=feed, svn=svn

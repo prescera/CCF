@@ -626,6 +626,12 @@ if(BUILD_TESTS)
     )
     target_link_libraries(tdx_verdict_test PRIVATE ccf_pal)
 
+    add_unit_test(
+      tdx_runtime_measurements_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/tdx_runtime_measurements.cpp
+    )
+    target_link_libraries(tdx_runtime_measurements_test PRIVATE ccf_kv)
+
     add_unit_test(map_test ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/map_test.cpp)
 
     add_unit_test(

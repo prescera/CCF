@@ -6,6 +6,7 @@
 #include "ccf/ds/json.h"
 #include "ccf/service/tables/tdx_config_id.h"
 #include "ccf/service/tables/tdx_measurements.h"
+#include "ccf/service/tables/tdx_runtime_measurements.h"
 #include "ccf/service/tables/tdx_tcb_policy.h"
 #include "node/gov/api_version.h"
 
@@ -138,6 +139,8 @@ namespace ccf::gov::endpoints
       std::map<std::string, std::string> config_id;
       // Keyed by FMSPC; the empty key is the default.
       std::map<std::string, ccf::TdxTcbPolicy> tcb_policies;
+      // Registered (MRTD, RTMR1, RTMR2) tuples, "<mrtd>:<rtmr1>:<rtmr2>".
+      std::vector<std::string> runtime_measurements;
 
       // Needed because this appears as an optional field below, and the
       // optional-field machinery compares against a default instance.
@@ -151,7 +154,9 @@ namespace ccf::gov::endpoints
       config_id,
       "configId",
       tcb_policies,
-      "tcbPolicies");
+      "tcbPolicies",
+      runtime_measurements,
+      "runtimeMeasurements");
 
     struct JoinPolicy
     {
@@ -928,6 +933,18 @@ namespace ccf::gov::endpoints
               [&tdx](
                 const std::string& fmspc, const ccf::TdxTcbPolicy& policy) {
                 tdx.tcb_policies.emplace(fmspc, policy);
+                return true;
+              });
+
+            auto runtime_handle =
+              ctx.tx.template ro<ccf::TdxRuntimeMeasurements>(
+                ccf::Tables::NODE_TDX_RUNTIME_MEASUREMENTS);
+            runtime_handle->foreach(
+              [&tdx](const std::string& key, const ccf::CodeStatus& status) {
+                if (status == ccf::CodeStatus::ALLOWED_TO_JOIN)
+                {
+                  tdx.runtime_measurements.push_back(key);
+                }
                 return true;
               });
 
