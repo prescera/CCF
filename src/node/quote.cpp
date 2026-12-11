@@ -17,6 +17,7 @@
 #include "ccf/service/tables/tcb_verification.h"
 #include "ccf/service/tables/tdx_config_id.h"
 #include "ccf/service/tables/tdx_measurements.h"
+#include "ccf/service/tables/tdx_runtime_measurements.h"
 #include "ccf/service/tables/tdx_tcb_policy.h"
 #include "ccf/service/tables/uvm_endorsements.h"
 #include "ccf/service/tables/virtual_measurements.h"
@@ -132,6 +133,40 @@ namespace ccf
       }
     }
 
+    return QuoteVerificationResult::Verified;
+  }
+
+  // A TDX node must present an (MRTD, RTMR1, RTMR2) tuple governance
+  // registered: MRTD alone covers only the firmware, and the kernel and its
+  // command line (debug switches included) are in RTMR1 and RTMR2. See
+  // tdx_runtime_measurements.h.
+  QuoteVerificationResult verify_tdx_runtime_measurements_against_store(
+    ccf::kv::ReadOnlyTx& tx, const QuoteInfo& quote_info)
+  {
+    pal::tdx::Verdict verdict;
+    try
+    {
+      verdict = pal::tdx::verify(quote_info);
+    }
+    catch (const std::exception& e)
+    {
+      LOG_FAIL_FMT("Intel TDX: {}", e.what());
+      return QuoteVerificationResult::Failed;
+    }
+    const auto key = tdx_runtime_measurements_key(verdict);
+    if (!key.has_value())
+    {
+      LOG_FAIL_FMT("Intel TDX: the quote does not carry all four RTMRs");
+      return QuoteVerificationResult::Failed;
+    }
+    if (!is_tdx_runtime_measurement_allowed(tx, key.value()))
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: (MRTD, RTMR1, RTMR2) {} is not registered to join this "
+        "service",
+        key.value());
+      return QuoteVerificationResult::FailedMeasurementNotFound;
+    }
     return QuoteVerificationResult::Verified;
   }
 
@@ -322,17 +357,27 @@ namespace ccf
 
     bool accepted_policy = false;
 
-    if (quote_info.format == QuoteFormat::insecure_virtual)
+    if (
+      quote_info.format == QuoteFormat::insecure_virtual ||
+      quote_info.format == QuoteFormat::amd_sev_snp_v1)
     {
-      auto* accepted_policies_table =
-        tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA);
-      accepted_policy =
-        accepted_policies_table->contains(HostData(config_id->data));
-    }
-    else if (quote_info.format == QuoteFormat::amd_sev_snp_v1)
-    {
-      auto* accepted_policies_table = tx.ro<SnpHostDataMap>(Tables::HOST_DATA);
-      accepted_policy = accepted_policies_table->has(HostData(config_id->data));
+      // The attested value itself. HostData is a Sha256Hash, whose vector
+      // constructor would hash the claim rather than hold it.
+      const auto host_data = AttestationProvider::get_host_data(quote_info);
+      if (!host_data.has_value())
+      {
+        return QuoteVerificationResult::FailedHostDataDigestNotFound;
+      }
+      if (quote_info.format == QuoteFormat::insecure_virtual)
+      {
+        accepted_policy = tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA)
+                            ->contains(host_data.value());
+      }
+      else
+      {
+        accepted_policy =
+          tx.ro<SnpHostDataMap>(Tables::HOST_DATA)->has(host_data.value());
+      }
     }
     else if (quote_info.format == QuoteFormat::intel_tdx_v1)
     {
@@ -816,6 +861,15 @@ namespace ccf
     if (rc != QuoteVerificationResult::Verified)
     {
       return rc;
+    }
+
+    if (quote_info.format == QuoteFormat::intel_tdx_v1)
+    {
+      rc = verify_tdx_runtime_measurements_against_store(tx, quote_info);
+      if (rc != QuoteVerificationResult::Verified)
+      {
+        return rc;
+      }
     }
 
     rc = verify_tcb_version_against_store(tx, quote_info);

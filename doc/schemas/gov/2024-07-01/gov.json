@@ -2355,12 +2355,21 @@
           "additionalProperties": {
             "$ref": "#/definitions/ServiceState.TdxTcbPolicy"
           }
+        },
+        "runtimeMeasurements": {
+          "type": "array",
+          "description": "Acceptable (MRTD, RTMR1, RTMR2) tuples, each as \"<mrtd>:<rtmr1>:<rtmr2>\" in lowercase hex. RTMR1 measures the guest kernel and RTMR2 its command line; a node must present one of these as well as an acceptable MRTD and MRCONFIGID.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{96}:[a-f0-9]{96}:[a-f0-9]{96}$"
+          }
         }
       },
       "required": [
         "measurements",
         "configId",
-        "tcbPolicies"
+        "tcbPolicies",
+        "runtimeMeasurements"
       ]
     },
     "ServiceState.TdxTcbPolicy": {

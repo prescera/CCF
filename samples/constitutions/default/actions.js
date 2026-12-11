@@ -1388,6 +1388,33 @@ const actions = new Map([
     ),
   ],
   [
+    "add_tdx_runtime_measurements",
+    new Action(
+      function (args) {
+        // A node joins only with an (MRTD, RTMR1, RTMR2) tuple registered here:
+        // RTMR1 measures the guest kernel, RTMR2 its command line (and through
+        // it the guest image's dm-verity root hash, and any debug switch).
+        checkType(args.measurement, "string", "measurement");
+        checkHexString(args.measurement, "measurement", 48);
+        checkType(args.rtmr1, "string", "rtmr1");
+        checkHexString(args.rtmr1, "rtmr1", 48);
+        checkType(args.rtmr2, "string", "rtmr2");
+        checkHexString(args.rtmr2, "rtmr2", 48);
+      },
+      function (args, proposalId) {
+        // Validation admits lowercase hex only, the form nodes look up.
+        const key = [args.measurement, args.rtmr1, args.rtmr2].join(":");
+        ccf.kv["public:ccf.gov.nodes.tdx.runtime_measurements"].set(
+          ccf.strToBuf(key),
+          ccf.jsonCompatibleToBuf("AllowedToJoin"),
+        );
+
+        // Adding a new allowed tuple changes the semantics of any other open proposals, so invalidate them to avoid confusion or malicious vote modification
+        invalidateOtherOpenProposals(proposalId);
+      },
+    ),
+  ],
+  [
     "add_tdx_config_id",
     new Action(
       function (args) {
@@ -1489,6 +1516,24 @@ const actions = new Map([
       function (args) {
         ccf.kv["public:ccf.gov.nodes.tdx.measurements"].delete(
           ccf.strToBuf(args.measurement),
+        );
+      },
+    ),
+  ],
+  [
+    "remove_tdx_runtime_measurements",
+    new Action(
+      function (args) {
+        checkType(args.measurement, "string", "measurement");
+        checkType(args.rtmr1, "string", "rtmr1");
+        checkType(args.rtmr2, "string", "rtmr2");
+      },
+      function (args) {
+        const key = [args.measurement, args.rtmr1, args.rtmr2]
+          .map((h) => h.toLowerCase())
+          .join(":");
+        ccf.kv["public:ccf.gov.nodes.tdx.runtime_measurements"].delete(
+          ccf.strToBuf(key),
         );
       },
     ),
