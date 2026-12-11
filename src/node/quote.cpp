@@ -322,17 +322,27 @@ namespace ccf
 
     bool accepted_policy = false;
 
-    if (quote_info.format == QuoteFormat::insecure_virtual)
+    if (
+      quote_info.format == QuoteFormat::insecure_virtual ||
+      quote_info.format == QuoteFormat::amd_sev_snp_v1)
     {
-      auto* accepted_policies_table =
-        tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA);
-      accepted_policy =
-        accepted_policies_table->contains(HostData(config_id->data));
-    }
-    else if (quote_info.format == QuoteFormat::amd_sev_snp_v1)
-    {
-      auto* accepted_policies_table = tx.ro<SnpHostDataMap>(Tables::HOST_DATA);
-      accepted_policy = accepted_policies_table->has(HostData(config_id->data));
+      // The attested value itself. HostData is a Sha256Hash, whose vector
+      // constructor would hash the claim rather than hold it.
+      const auto host_data = AttestationProvider::get_host_data(quote_info);
+      if (!host_data.has_value())
+      {
+        return QuoteVerificationResult::FailedHostDataDigestNotFound;
+      }
+      if (quote_info.format == QuoteFormat::insecure_virtual)
+      {
+        accepted_policy = tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA)
+                            ->contains(host_data.value());
+      }
+      else
+      {
+        accepted_policy =
+          tx.ro<SnpHostDataMap>(Tables::HOST_DATA)->has(host_data.value());
+      }
     }
     else if (quote_info.format == QuoteFormat::intel_tdx_v1)
     {
