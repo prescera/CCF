@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace ccf::pal::tdx
 {
@@ -100,7 +101,17 @@ namespace ccf::pal::tdx
     // Non-empty if a configured grace window let evidence pass that would
     // otherwise have been rejected. Never silent.
     bool degraded = false;
+
+    // The DEBUG bit of the TD's attributes. A returned verdict always has it
+    // false: verdict_from_json() refuses a debug TD outright.
+    bool debug = true;
   };
+
+  // Turn libtav's verdict JSON into a Verdict. Throws if a claim is missing or
+  // malformed, or if the TD is in debug mode, whatever the hardware policy
+  // allowed. verify() uses this; it is separate so it can be tested without
+  // hardware or collateral.
+  Verdict verdict_from_json(std::string_view tav_verdict);
 
   // Verify a TDX quote and return everything CCF needs from it.
   //

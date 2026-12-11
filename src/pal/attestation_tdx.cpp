@@ -297,6 +297,83 @@ namespace ccf::pal
 
   namespace tdx
   {
+    Verdict verdict_from_json(std::string_view tav_verdict)
+    {
+      const auto parsed = nlohmann::json::parse(tav_verdict);
+      const auto& claims = parsed.at("claims");
+      const auto& collateral = parsed.at("collateral");
+
+      log_verdict(parsed);
+
+      Verdict verdict;
+      verdict.launch_measurement = TdxAttestationMeasurement(claim_bytes(
+        claims, "launch_measurement", tdx_attestation_measurement_size));
+      verdict.config_id =
+        TdxConfigId(claim_bytes(claims, "config_id", tdx_config_id_size));
+      verdict.report_data =
+        claim_bytes(claims, "report_data", tdx_attestation_report_data_size);
+      const auto rtmrs = claims.find("runtime_measurements");
+      if (rtmrs == claims.end() || !rtmrs->is_array() || rtmrs->size() != 4)
+      {
+        throw std::logic_error(
+          "Intel TDX: verdict claim 'runtime_measurements' is not four RTMRs");
+      }
+      for (const auto& rtmr : *rtmrs)
+      {
+        if (
+          !rtmr.is_string() ||
+          rtmr.get<std::string>().size() !=
+            tdx_attestation_measurement_size * 2)
+        {
+          throw std::logic_error(
+            "Intel TDX: an RTMR in the verdict is not a 48-byte hex string");
+        }
+        verdict.runtime_measurements.push_back(
+          ccf::ds::from_hex(rtmr.get<std::string>()));
+      }
+
+      // A TD in debug mode lets the host read and change its memory, so its
+      // measurements mean nothing. libtav refuses one only when its hardware
+      // policy says so, and that policy comes from the node's configuration,
+      // which is not measured. So the refusal is made here, unconditionally,
+      // and a verdict that does not say is refused too.
+      const auto debug = claims.find("debug");
+      if (debug == claims.end() || !debug->is_boolean())
+      {
+        throw std::logic_error(
+          "Intel TDX: verdict does not say whether the TD is in debug mode");
+      }
+      verdict.debug = debug->get<bool>();
+      if (verdict.debug)
+      {
+        throw std::logic_error(
+          "Intel TDX: the TD is in debug mode; it is refused whatever the "
+          "hardware policy allows");
+      }
+
+      verdict.tcb_status = parsed.value("tcb_status", "");
+      verdict.tcb_evaluation_data_number =
+        collateral.value("tcb_eval_data_number", 0);
+      verdict.tcb_channel = collateral.value("channel", "");
+
+      const auto platform_id = claims.find("platform_id");
+      if (platform_id != claims.end())
+      {
+        verdict.fmspc = platform_id->value("fmspc", "");
+      }
+
+      const auto advisories = parsed.find("advisory_ids");
+      if (advisories != parsed.end())
+      {
+        verdict.advisory_ids = advisories->get<std::vector<std::string>>();
+      }
+
+      const auto degradations = parsed.find("degradations");
+      verdict.degraded = degradations != parsed.end() && !degradations->empty();
+
+      return verdict;
+    }
+
     Verdict verify(const QuoteInfo& quote_info)
     {
       if (quote_info.format != QuoteFormat::intel_tdx_v1)
@@ -371,60 +448,7 @@ namespace ccf::pal
           out.view()));
       }
 
-      const auto parsed = nlohmann::json::parse(out.view());
-      const auto& claims = parsed.at("claims");
-      const auto& collateral = parsed.at("collateral");
-
-      log_verdict(parsed);
-
-      Verdict verdict;
-      verdict.launch_measurement = TdxAttestationMeasurement(claim_bytes(
-        claims, "launch_measurement", tdx_attestation_measurement_size));
-      verdict.config_id =
-        TdxConfigId(claim_bytes(claims, "config_id", tdx_config_id_size));
-      verdict.report_data =
-        claim_bytes(claims, "report_data", tdx_attestation_report_data_size);
-      const auto rtmrs = claims.find("runtime_measurements");
-      if (rtmrs == claims.end() || !rtmrs->is_array() || rtmrs->size() != 4)
-      {
-        throw std::logic_error(
-          "Intel TDX: verdict claim 'runtime_measurements' is not four RTMRs");
-      }
-      for (const auto& rtmr : *rtmrs)
-      {
-        if (
-          !rtmr.is_string() ||
-          rtmr.get<std::string>().size() !=
-            tdx_attestation_measurement_size * 2)
-        {
-          throw std::logic_error(
-            "Intel TDX: an RTMR in the verdict is not a 48-byte hex string");
-        }
-        verdict.runtime_measurements.push_back(
-          ccf::ds::from_hex(rtmr.get<std::string>()));
-      }
-
-      verdict.tcb_status = parsed.value("tcb_status", "");
-      verdict.tcb_evaluation_data_number =
-        collateral.value("tcb_eval_data_number", 0);
-      verdict.tcb_channel = collateral.value("channel", "");
-
-      const auto platform_id = claims.find("platform_id");
-      if (platform_id != claims.end())
-      {
-        verdict.fmspc = platform_id->value("fmspc", "");
-      }
-
-      const auto advisories = parsed.find("advisory_ids");
-      if (advisories != parsed.end())
-      {
-        verdict.advisory_ids = advisories->get<std::vector<std::string>>();
-      }
-
-      const auto degradations = parsed.find("degradations");
-      verdict.degraded = degradations != parsed.end() && !degradations->empty();
-
-      return verdict;
+      return verdict_from_json(out.view());
     }
   }
 

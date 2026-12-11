@@ -621,6 +621,11 @@ if(BUILD_TESTS)
     set_property(TEST snp_attestation_test APPEND PROPERTY LABELS snp)
     set_property(TEST snp_attestation_test APPEND PROPERTY CONFIGURATIONS snp)
 
+    add_unit_test(
+      tdx_verdict_test ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/tdx_verdict.cpp
+    )
+    target_link_libraries(tdx_verdict_test PRIVATE ccf_pal)
+
     add_unit_test(map_test ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/map_test.cpp)
 
     add_unit_test(
