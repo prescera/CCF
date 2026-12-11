@@ -202,15 +202,28 @@ and the KMS network, one network at a time.
    ```
 
    The arguments are lowercase hex, 48 bytes each.
-3. **Check the registration.** `GET /gov/service/join-policy` should list
-   `<mrtd>:<rtmr1>:<rtmr2>` under `tdx.runtimeMeasurements`. Compare it with the
-   `join tuple` that `verify_tdx_attestation` prints for a running node's
-   quote (`GET /node/quotes/self`, base64-decoded). If they differ, the guest image is not the one you measured, so
-   stop: a node with the new binary would refuse every joiner.
+3. **Check the registration.** Compare the registered tuple with the
+   `join tuple` that `verify_tdx_attestation` prints for each running node's
+   quote (`GET /node/quotes/self` on the node's own address, base64-decoded).
+   If they differ, the guest image is not the one you measured, so stop: a
+   node with the new binary would refuse every joiner. Nodes still on the old
+   binary do not report the table, so until a new node is serving, read the
+   tuple back from the accepted proposal
+   (`GET /gov/members/proposals/<id>/actions`). Do it straight away: CCF
+   deletes completed proposals when the next proposal is created. Once a new
+   node has joined, `GET /gov/service/join-policy` on that node's own address
+   lists `<mrtd>:<rtmr1>:<rtmr2>` under `tdx.runtimeMeasurements`.
 4. **Replace the nodes one at a time with ccf-operator.** Admit the new node
    image's MRCONFIGID as for any image update. Its RTMRs do not change,
    because they measure the guest and not the container. Wait for each new node to be trusted and caught up before
    retiring the next old one, so the network never drops below a majority.
+   ccf-operator adds a new node before it retires an old one, and retires the
+   primary last, so every replacement joins through an old-binary primary and
+   the new check applies only to joiners after the last old node has gone.
+   `spec.paused` on the CCFNetwork stops it between replacements if you want
+   to check each one. It takes effect at the operator's next pass, which may
+   already have started the next joiner. That joiner is not trusted while the
+   operator is paused.
    Once the primary runs the new binary, a joiner with an unregistered tuple
    is refused with 401 `Quote does not contain known enclave measurement`,
    and the primary's log reads `Intel TDX: (MRTD, RTMR1, RTMR2) … is not
@@ -226,7 +239,16 @@ registered tuples do no harm to old-binary nodes, which ignore the table.
 With the operator member's `operator_mode` left at auto-trust, the operator
 alone admits a node and that node receives the ledger secret. The tuple check
 narrows which nodes can be admitted. `"operator_mode": "propose"`, where the
-members vote on each admission, narrows who can admit them.
+members vote on each admission, narrows who can admit them. In that mode
+each replacement waits for two member votes: `transition_node_to_trusted`
+for the new node, then `remove_node` for the one it replaces. The operator
+does not track its open proposals, so it proposes the same step again on
+each pass until one is accepted. Vote for one, after checking the node id
+against the pod the operator started. The duplicates stay open but do
+nothing if accepted later: `transition_node_to_trusted` only changes a
+Pending node, and a `remove_node` duplicate names the node already retired. The
+constitution's limits on operator actions apply only to proposals it passes
+alone, so members are the only check on what it proposes in this mode.
 
 ## Verifying a quote outside the node
 
