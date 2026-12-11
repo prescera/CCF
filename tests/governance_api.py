@@ -2,6 +2,7 @@
 # Licensed under the Apache 2.0 License.
 import infra.clients
 import infra.network
+import infra.proposal
 import suite.test_requirements as reqs
 from loguru import logger as LOG  # type: ignore
 
@@ -143,6 +144,50 @@ def test_api_service_state(network, args):
     return network
 
 
+@reqs.description(
+    "Register and retire an Intel TDX (MRTD, RTMR1, RTMR2) tuple by governance"
+)
+def test_tdx_runtime_measurements(network, args):
+    # Admission itself needs a real TDX quote; this covers the governance half,
+    # which runs on any platform.
+    primary, _ = network.find_primary()
+    mrtd, rtmr1, rtmr2 = "a1" * 48, "b2" * 48, "c3" * 48
+    key = f"{mrtd}:{rtmr1}:{rtmr2}"
+
+    def registered():
+        with primary.api_versioned_client(api_version=args.gov_api_version) as c:
+            r = c.get("/gov/service/join-policy")
+            assert r.status_code == 200, r
+            return r.body.json()["tdx"]["runtimeMeasurements"]
+
+    assert key not in registered()
+
+    network.consortium.add_tdx_runtime_measurements(primary, mrtd, rtmr1, rtmr2)
+    assert key in registered()
+
+    # Malformed tuples are refused when proposed: short, non-hex, uppercase
+    # (the table is keyed by lowercase hex) and incomplete.
+    for bad in (
+        {"measurement": mrtd[:-2], "rtmr1": rtmr1, "rtmr2": rtmr2},
+        {"measurement": mrtd, "rtmr1": "zz" * 48, "rtmr2": rtmr2},
+        {"measurement": mrtd, "rtmr1": rtmr1, "rtmr2": rtmr2.upper()},
+        {"measurement": mrtd, "rtmr1": rtmr1},
+    ):
+        proposal_body, _ = network.consortium.make_proposal(
+            "add_tdx_runtime_measurements", **bad
+        )
+        try:
+            network.consortium.get_any_active_member().propose(primary, proposal_body)
+        except infra.proposal.ProposalNotCreated:
+            pass
+        else:
+            raise AssertionError(f"malformed tuple {bad} was accepted")
+
+    network.consortium.remove_tdx_runtime_measurements(primary, mrtd, rtmr1, rtmr2)
+    assert key not in registered()
+    return network
+
+
 @reqs.description("Check that TypeSpec-defined transactions interface is available")
 def test_api_transactions(network, args):
     primary, _ = network.find_primary()
@@ -174,3 +219,4 @@ def run(args):
 
         network = test_api_service_state(network, args)
         network = test_api_transactions(network, args)
+        network = test_tdx_runtime_measurements(network, args)
