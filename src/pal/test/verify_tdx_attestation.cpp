@@ -83,6 +83,19 @@ int main(int argc, char** argv)
   std::cout << "  MRTD        : " << measurement.hex_str() << '\n';
   std::cout << "  report_data : " << report_data.hex_str() << '\n';
 
+  // What a node from this TD must have registered to join: the
+  // add_tdx_runtime_measurements arguments, and the join-policy entry.
+  const auto verdict = ccf::pal::tdx::verify(quote_info);
+  if (verdict.runtime_measurements.size() == 4)
+  {
+    const auto rtmr1 = ccf::ds::to_hex(verdict.runtime_measurements[1]);
+    const auto rtmr2 = ccf::ds::to_hex(verdict.runtime_measurements[2]);
+    std::cout << "  RTMR1       : " << rtmr1 << '\n';
+    std::cout << "  RTMR2       : " << rtmr2 << '\n';
+    std::cout << "  join tuple  : " << measurement.hex_str() << ':' << rtmr1
+              << ':' << rtmr2 << '\n';
+  }
+
   if (!expected_measurement.empty())
   {
     if (measurement.hex_str() != expected_measurement)
