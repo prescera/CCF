@@ -674,6 +674,8 @@ namespace ccf::historical
               supporting_signatures.find(new_seqno);
             if (previous_supporting_it != supporting_signatures.end())
             {
+              // Earlier entries still need a signature even if another request
+              // has already filled this entry's receipt.
               reply_consumers.remove(
                 new_seqno,
                 handle,
@@ -681,8 +683,7 @@ namespace ccf::historical
               supporting_signatures.erase(previous_supporting_it);
               maintenance.release(new_seqno);
             }
-
-            if (new_details->receipt != nullptr)
+            else if (new_details->receipt != nullptr)
             {
               HISTORICAL_LOG(
                 "Already have a receipt for {}, so no need to populate more",
