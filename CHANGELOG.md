@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `ccf.crypto.digest` and `ccf.crypto.verifySignature` now accept SHA-384 and SHA-512, as their TypeScript typings already declared, so an application can verify the ES384 signatures that `ccf.crypto.sign` produces and that CCF's own COSE receipts carry.
+- Historical queries with receipts no longer stall when an overlapping query has already built the receipt for a later transaction in the same signature interval. Backported from microsoft/CCF #9030.
 
 ## [7.0.13]
 

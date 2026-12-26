@@ -2056,6 +2056,29 @@ TEST_CASE("Cache size with populate_receipts")
   }
 }
 
+TEST_CASE("StateCache finds a signature past an entry with a receipt")
+{
+  auto state = create_and_init_state();
+  const auto signature = write_transactions_and_signature(*state.kv_store, 2);
+  const auto shared = signature - 1;
+  const auto earlier = signature - 2;
+  auto ledger = construct_host_ledger(state.kv_store->get_consensus());
+  auto stub_writer = std::make_shared<StubWriter>();
+  ccf::historical::StateCache cache(
+    *state.kv_store, state.ledger_secrets, stub_writer);
+
+  REQUIRE(cache.get_store_at(2, signature) == nullptr);
+  REQUIRE(cache.handle_ledger_entry(signature, ledger.at(signature)));
+  REQUIRE(cache.get_state_at(0, shared) == nullptr);
+  REQUIRE(cache.get_state_at(1, earlier) == nullptr);
+  REQUIRE(cache.handle_ledger_entry(earlier, ledger.at(earlier)));
+  // Request 0 is visited first and fills the shared entry's receipt. Request 1
+  // must still search beyond that entry for its own signature.
+  REQUIRE(cache.handle_ledger_entry(shared, ledger.at(shared)));
+  REQUIRE(cache.get_state_at(0, shared) != nullptr);
+  validate_business_transaction(cache.get_state_at(1, earlier), earlier);
+}
+
 TEST_CASE("adjust_ranges")
 {
   using SeqNoSet = std::set<ccf::SeqNo>;

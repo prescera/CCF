@@ -408,9 +408,12 @@ namespace ccf::historical
             // the code much simpler.
 
             HISTORICAL_LOG("{} is not a signature", new_seqno);
-            supporting_signatures.erase(new_seqno);
+            // Earlier entries still need a signature even if another request
+            // has already filled this entry's receipt.
+            const bool was_supporting =
+              supporting_signatures.erase(new_seqno) != 0;
 
-            if (new_details->receipt != nullptr)
+            if (!was_supporting && new_details->receipt != nullptr)
             {
               HISTORICAL_LOG(
                 "Already have a receipt for {}, so no need to populate more",
