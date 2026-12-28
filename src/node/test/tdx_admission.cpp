@@ -16,6 +16,8 @@
 #include "ccf/crypto/eddsa_key_pair.h"
 #include "ccf/crypto/hash_provider.h"
 #include "ccf/ds/hex.h"
+#include "ccf/js/core/context.h"
+#include "ccf/js/extensions/tdx_attestation.h"
 #include "ccf/node/quote.h"
 #include "ccf/pal/attestation_tdx.h"
 #include "ccf/service/tables/node_join_policy.h"
@@ -1322,6 +1324,57 @@ TEST_CASE_FIXTURE(
     registered.node_join_policy.reset();
     CHECK(admit(quote, registered, node_key, statement, service) == refused);
   }
+}
+
+// What an application gets from verifyTdxAttestation(). The names are those of
+// TdxAttestationResult in js/ccf-app/src/global.ts.
+TEST_CASE_FIXTURE(Fixture, "JavaScript applications can verify a quote")
+{
+  js::core::Context ctx(js::TxAccess::APP_RO);
+  ctx.add_extension(
+    std::make_shared<js::extensions::TdxAttestationExtension>());
+  auto verify = ctx.get_exported_function(
+    "export function verify(quote, endorsements) { return JSON.stringify("
+    "tdx_attestation.verifyTdxAttestation(quote, endorsements)); }",
+    "verify",
+    "/verify.js");
+  const auto call = [&](const QuoteInfo& quote) {
+    return ctx.call_with_rt_options(
+      verify,
+      {ctx.new_array_buffer_copy(quote.quote),
+       ctx.new_array_buffer_copy(quote.endorsements)},
+      std::nullopt,
+      js::core::RuntimeLimitsPolicy::NONE);
+  };
+
+  auto quote = sample_quote();
+  const auto verdict = pal::tdx::verify(quote);
+  const auto result = call(quote);
+  REQUIRE_FALSE(result.is_exception());
+  std::vector<std::string> rtmrs;
+  for (const auto& rtmr : verdict.runtime_measurements)
+  {
+    rtmrs.push_back(ccf::ds::to_hex(rtmr));
+  }
+  const nlohmann::json expected = {
+    {"launch_measurement", verdict.launch_measurement.hex_str()},
+    {"config_id", verdict.config_id.hex_str()},
+    {"report_data", ccf::ds::to_hex(verdict.report_data)},
+    {"runtime_measurements", rtmrs},
+    {"tcb_status", "UpToDate"},
+    {"tcb_channel", "standard"},
+    {"fmspc", "b0c06f000000"},
+    {"tcb_evaluation_data_number", 17},
+    {"advisory_ids", nlohmann::json::array()}};
+  CHECK(nlohmann::json::parse(ctx.to_str(result).value()) == expected);
+
+  auto nested = quote;
+  const auto endorsements = nested_endorsements(350'000);
+  nested.endorsements.assign(endorsements.begin(), endorsements.end());
+  CHECK(call(nested).is_exception());
+
+  quote.quote.resize(100);
+  CHECK(call(quote).is_exception());
 }
 
 // The endpoints that create a service and let a node join it, on a node whose

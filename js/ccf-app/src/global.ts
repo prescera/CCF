@@ -837,3 +837,50 @@ export interface SnpAttestation {
     endorsed_tcb?: string,
   ): SnpAttestationResult;
 }
+
+export interface TdxAttestationResult {
+  /** MRTD, as 96 hex characters */
+  launch_measurement: string;
+  /** MRCONFIGID, as 96 hex characters */
+  config_id: string;
+  /** Report data of the quote, as 128 hex characters */
+  report_data: string;
+  /** RTMR0 to RTMR3, each as 96 hex characters */
+  runtime_measurements: string[];
+  /** Intel's TCB status of the platform, for example "UpToDate" */
+  tcb_status: string;
+  /**
+   * The channel of the collateral, "standard" or "early". This is what the
+   * sender of the collateral says, since the collateral does not name it.
+   */
+  tcb_channel: string;
+  /** FMSPC of the platform, as 12 hex characters */
+  fmspc: string;
+  /** Intel's TCB evaluation data number of the collateral */
+  tcb_evaluation_data_number: number;
+  /** Intel advisories that apply to the platform, for example "INTEL-SA-00837" */
+  advisory_ids: string[];
+}
+
+export const tdx_attestation: TdxAttestation = (<any>globalThis)
+  .tdx_attestation;
+
+export interface TdxAttestation {
+  /**
+   * Verify an Intel TDX quote, and return what it attests.
+   *
+   * Throws if the quote is not genuine, or if the node's own hardware policy
+   * refuses the platform's TCB. The node must be configured with a collateral
+   * bundle, so this works only on nodes that run on Intel TDX. The caller must
+   * decide whether the measurements, the report data and the TCB are acceptable.
+   *
+   * @param quote Raw TDX quote
+   * @param endorsements JSON object with the Intel collateral for the quote's
+   * platform (collateral) and its channel (channel). If omitted, the
+   * collateral bundle of the node is used.
+   */
+  verifyTdxAttestation(
+    quote: ArrayBuffer,
+    endorsements?: ArrayBuffer,
+  ): TdxAttestationResult;
+}

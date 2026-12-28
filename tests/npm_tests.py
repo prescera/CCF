@@ -1016,6 +1016,25 @@ def test_npm_app(network, args):
             )
             assert r.status_code == http.HTTPStatus.BAD_REQUEST, r.status_code
 
+        # Verifying a quote needs a node on Intel TDX, with a collateral bundle.
+        # Here, on other platforms, this checks that the call reaches the
+        # verifier and that its errors reach the application. The result for a
+        # valid quote is covered by tdx_admission_test.
+        LOG.info("Test verifyTdxAttestation")
+        sample = os.path.join(PARENT_DIR, "3rdparty", "test", "dcap-qvl")
+        with open(os.path.join(sample, "tdx_quote"), "rb") as f:
+            quote = b64encode(f.read()).decode()
+        with open(
+            os.path.join(sample, "tdx_quote_collateral.json"), encoding="utf-8"
+        ) as f:
+            envelope = {"collateral": json.load(f), "channel": "standard"}
+        endorsements = b64encode(json.dumps(envelope).encode()).decode()
+        for body in ({"quote": quote, "endorsements": endorsements}, {"quote": quote}):
+            r = c.post("/app/verifyTdxAttestation", body)
+            assert r.status_code == http.HTTPStatus.BAD_REQUEST, r.status_code
+            message = r.body.json()["error"]["message"]
+            assert message.startswith("Failed to verify Intel TDX attestation: "), r
+
         validate_openapi(c)
         generate_and_verify_jwk(c)
 

@@ -505,6 +505,82 @@
         }
       }
     },
+    "/verifyTdxAttestation": {
+      "post": {
+        "js_module": "endpoints/tdx_attestation.js",
+        "js_function": "verifyTdxAttestation",
+        "redirection_strategy": "none",
+        "authn_policies": ["user_cert"],
+        "mode": "readonly",
+        "openapi": {
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "quote": {
+                      "type": "string"
+                    },
+                    "endorsements": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Ok",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "properties": {
+                      "launch_measurement": {
+                        "type": "string"
+                      },
+                      "config_id": {
+                        "type": "string"
+                      },
+                      "report_data": {
+                        "type": "string"
+                      },
+                      "runtime_measurements": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "tcb_status": {
+                        "type": "string"
+                      },
+                      "tcb_channel": {
+                        "type": "string"
+                      },
+                      "fmspc": {
+                        "type": "string"
+                      },
+                      "tcb_evaluation_data_number": {
+                        "type": "number"
+                      },
+                      "advisory_ids": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/verifySnpAttestation": {
       "post": {
         "js_module": "endpoints/snp_attestation.js",

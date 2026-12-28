@@ -9,7 +9,8 @@
     "src/historical.ts",
     "src/kv.ts",
     "src/polyfill.ts",
-    "src/snp_attestation.ts"
+    "src/snp_attestation.ts",
+    "src/tdx_attestation.ts"
   ],
   "out": "html",
   "theme": "default",

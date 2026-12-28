@@ -33,7 +33,8 @@ The sample app has the following folder layout:
     │       ├── partition.ts
     │       ├── rpc.ts
     │       ├── snp_attestation.ts
-    │       └── spin.ts
+    │       ├── spin.ts
+    │       └── tdx_attestation.ts
     ├── app.json
     ├── package.json
     ├── rollup.config.js
