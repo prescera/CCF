@@ -1905,11 +1905,26 @@ namespace ccf
 
       config = config_;
       startup_inputs = resolve_startup_inputs(config, start_type);
-      if (config.sealing_recovery.has_value())
+      if (
+        config.sealing_recovery.has_value() &&
+        ccf::pal::platform != ccf::pal::Platform::SNP)
       {
-        CCF_ASSERT_FMT(
-          ccf::pal::platform == ccf::pal::Platform::SNP,
-          "Sealing ledger secrets is only supported on SEV-SNP platforms");
+        // A hard error rather than CCF_ASSERT, which compiles away under
+        // NDEBUG: a release build would otherwise accept the configuration and
+        // fail much later, inside the SEV-SNP key derivation, with a message
+        // that does not mention sealing.
+        //
+        // Sealing depends on SEV-SNP's hardware-derived key
+        // (SEV_SNP_GUEST_MSG_DERIVED_KEY), which is bound to the guest's
+        // measurement. Intel TDX exposes no counterpart: configfs-tsm offers
+        // report generation only, so there is nothing to derive a sealing key
+        // from inside the Trust Domain. On TDX, ledger secrets must be
+        // protected by a key released on attestation by an external key
+        // management service, rather than sealed locally.
+        throw std::logic_error(fmt::format(
+          "Sealing ledger secrets is only supported on SEV-SNP platforms, but "
+          "this node is running on {}",
+          nlohmann::json(ccf::pal::platform).get<std::string>()));
       }
       const auto now = std::chrono::system_clock::now();
       LOG_INFO_FMT("Startup host time: {}", now);

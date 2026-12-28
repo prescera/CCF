@@ -671,6 +671,19 @@ TEST_CASE_FIXTURE(Launch, "A debug TD does not launch")
   }
 }
 
+TEST_CASE_FIXTURE(Launch, "Sealing recovery is refused on TDX")
+{
+  config.sealing_recovery.emplace();
+  for (const auto type : start_types)
+  {
+    CAPTURE(type);
+    CHECK(
+      create(type) ==
+      "Sealing ledger secrets is only supported on SEV-SNP platforms, but "
+      "this node is running on TDX");
+  }
+}
+
 TEST_CASE_FIXTURE(
   Launch, "A node does not launch if libtav cannot give it a quote")
 {
