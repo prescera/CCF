@@ -8,6 +8,15 @@ crate-type = ["staticlib"]
 
 [dependencies]
 tav-ffi = { package = "tee-attestation-verification-ffi", path = "../../3rdparty/internal/tee-attestation-verification/ffi", default-features = false, features = ["crypto_openssl"] }
+# TEE Attestation Verifier: the TDX attestation verifier, consumed over its
+# C ABI by src/pal/attestation_tdx.cpp. Depended on here rather than linked as a
+# second static library because two independent Rust `staticlib`s each bundle their
+# own copy of libstd, which collides at link time. Folding it into this aggregate
+# means its `tav_*` symbols land in libccf_rs.a alongside those of upstream's TAV,
+# and no new CMake target is needed.
+# It is its own repository, checked out beside CCF (see cmake/ccf_rs.cmake), and its
+# package is called `tav-ffi`, which upstream's TAV already takes here.
+tdx-tav = { package = "tav-ffi", path = "../../../tee-attestation-verifier/crates/tav-ffi" }
 
 [profile.release]
 lto = true

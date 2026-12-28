@@ -9,6 +9,54 @@ set(CCF_RS_LIB_BUILD_PATH "${CMAKE_BINARY_DIR}/${CCF_RS_LIB}")
 set(CCF_RS_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo/build")
 set(CCF_RS_COMBINED_OBJECT "${CCF_RS_CARGO_TARGET_DIR}/ccf_rs_combined.o")
 
+# The TEE Attestation Verifier (tav), which verifies Intel TDX quotes,
+# is its own repository, checked out beside this one. src/rust/Cargo.toml names
+# the same location for its tdx-tav dependency.
+#
+# It is not upstream's 3rdparty/internal/tee-attestation-verification, which is
+# also called TAV and verifies SEV-SNP reports. The two share the tav_ prefix and
+# the <tav/...> include directory, but no symbol and no header: ours is only
+# <tav/tav.h>. Cargo refuses to build ccf-rs if they ever define the same symbol.
+get_filename_component(
+  TAV_DIR
+  "${CCF_DIR}/../tee-attestation-verifier"
+  ABSOLUTE
+)
+if(NOT EXISTS "${TAV_DIR}/crates/tav-ffi/Cargo.toml")
+  message(
+    FATAL_ERROR
+    "tav not found at ${TAV_DIR}. Clone tee-attestation-verifier "
+    "into the directory that contains this CCF checkout."
+  )
+endif()
+
+# The commit of tav that this version of CCF is tested with. To build with
+# another one, or with a copy that has no git history, set TAV_COMMIT to that
+# commit or to an empty string.
+set(
+  TAV_COMMIT
+  "6b82bb452d4c9f685a0927368df97a78e0efdd80"
+  CACHE STRING
+  "Commit of tav to require, or empty to accept any"
+)
+if(TAV_COMMIT)
+  execute_process(
+    COMMAND
+      git -c safe.directory=* -C "${TAV_DIR}" describe --always --dirty
+      --abbrev=40 --exclude=*
+    OUTPUT_VARIABLE TAV_FOUND
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  if(NOT TAV_FOUND STREQUAL TAV_COMMIT)
+    message(
+      FATAL_ERROR
+      "${TAV_DIR} is at commit '${TAV_FOUND}', but this version of CCF needs "
+      "tav ${TAV_COMMIT}. Check out that commit, or set -DTAV_COMMIT."
+    )
+  endif()
+endif()
+
 find_program(CARGO NAMES cargo REQUIRED)
 find_program(RUSTC NAMES rustc REQUIRED)
 
@@ -89,6 +137,8 @@ add_custom_target(
     "${CCF_RS_DIR}/Cargo.lock"
     "${CCF_RS_DIR}/rust-toolchain.toml"
     "${CCF_DIR}/3rdparty/internal/tee-attestation-verification/ffi/Cargo.toml"
+    "${TAV_DIR}/Cargo.toml"
+    "${TAV_DIR}/crates/tav-ffi/Cargo.toml"
   COMMENT
     "Building ${CCF_RS_PACKAGE} Rust static library (Cargo profile: ${CCF_RS_CARGO_PROFILE_NAME})"
   USES_TERMINAL
