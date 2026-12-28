@@ -17,15 +17,23 @@
 #include "ccf/ds/hex.h"
 #include "ccf/node/quote.h"
 #include "ccf/pal/attestation_tdx.h"
+#include "ccf/service/tables/tdx_config_id.h"
+#include "ccf/service/tables/tdx_tcb_policy.h"
 #include "crypto/certs.h"
 #include "ds/files.h"
+#include "kv/null_encryptor.h"
+#include "kv/store.h"
 #include "node/node_state.h"
+#include "node/rpc/member_frontend.h"
+#include "node/rpc/test/node_stub.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <regex>
+#include <set>
 #include <tav/tav.h>
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
@@ -699,4 +707,53 @@ TEST_CASE_FIXTURE(
       create(StartType::Start).find("could not export the collateral") != npos);
     export_code.reset();
   }
+}
+
+// What governance shows of a TDX node, against the published schema.
+TEST_CASE_FIXTURE(Fixture, "The governance API follows its schema")
+{
+  const auto schema = files::slurp_json(GOV_SCHEMA).at("definitions");
+  const auto names = [](const nlohmann::json& object) {
+    std::set<std::string> result;
+    for (const auto& [name, _] : object.items())
+    {
+      result.insert(name);
+    }
+    return result;
+  };
+
+  NodeInfo node;
+  node.quote_info = sample_quote();
+  kv::Store store;
+  auto tx = store.create_read_only_tx();
+  const auto quote_info =
+    gov::endpoints::produce_node_description(
+      NodeId("node"),
+      node,
+      tx.ro<NodeEndorsedCertificates>(Tables::NODE_ENDORSED_CERTIFICATES))
+      .quote_info;
+
+  const auto& quote_schema = schema.at("ServiceState.TdxQuoteInfo");
+  auto expected = names(quote_schema.at("properties"));
+  expected.insert("format");
+  CHECK(names(quote_info) == expected);
+  CHECK(quote_info.at("format") == quote_schema.at("x-ms-discriminator-value"));
+  CHECK(quote_info.at("quote") == crypto::b64_from_raw(node.quote_info.quote));
+  CHECK(
+    quote_info.at("endorsements") ==
+    crypto::b64_from_raw(node.quote_info.endorsements));
+
+  const auto& tuple_schema = schema.at("ServiceState.TdxJoinPolicy")
+                               .at("properties")
+                               .at("runtimeMeasurements")
+                               .at("items");
+  CHECK(std::regex_match(
+    tdx_runtime_measurements_key(pal::tdx::verify(node.quote_info)).value(),
+    std::regex(tuple_schema.at("pattern").get<std::string>())));
+
+  // Fields that have their default value are left out.
+  const nlohmann::json policy = TdxTcbPolicy{17, {"OutOfDate"}, "early"};
+  CHECK(
+    names(policy) ==
+    names(schema.at("ServiceState.TdxTcbPolicy").at("properties")));
 }

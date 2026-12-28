@@ -695,6 +695,12 @@ if(BUILD_TESTS)
     )
     target_link_libraries(tdx_verdict_test PRIVATE ccf_pal)
 
+    add_unit_test(
+      tdx_runtime_measurements_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/tdx_runtime_measurements.cpp
+    )
+    target_link_libraries(tdx_runtime_measurements_test PRIVATE ccf_kv)
+
     # The sample's collateral has expired, so the test replaces the verification
     # time by wrapping libtav. Production code cannot set it.
     add_unit_test(
@@ -707,7 +713,9 @@ if(BUILD_TESTS)
     )
     target_compile_definitions(
       tdx_admission_test
-      PRIVATE TDX_SAMPLE_DIR="${CCF_DIR}/3rdparty/test/dcap-qvl"
+      PRIVATE
+        TDX_SAMPLE_DIR="${CCF_DIR}/3rdparty/test/dcap-qvl"
+        GOV_SCHEMA="${CCF_DIR}/doc/schemas/gov/2024-07-01/gov.json"
     )
     target_link_libraries(tdx_admission_test PRIVATE ccf uv)
     target_link_options(

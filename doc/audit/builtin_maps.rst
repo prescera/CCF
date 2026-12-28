@@ -229,6 +229,52 @@ The minimum trusted TCB version for new nodes allowed to join the network (:doc:
     :project: CCF
     :members:
 
+``nodes.tdx.measurements``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted launch measurements (MRTD) for new nodes allowed to join the network (Intel TDX only).
+MRTD measures the guest's virtual firmware. A node must also have an entry in ``nodes.tdx.runtime_measurements``.
+
+**Key** Measurement (MRTD), represented as a lowercase hex-encoded string.
+
+**Value** Status represented as JSON.
+
+``nodes.tdx.config_id``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted configuration identities (MRCONFIGID) for new nodes allowed to join the network (Intel TDX only).
+On Kata Confidential Containers, a node's MRCONFIGID is the SHA-384 digest of the initdata document it was launched with.
+
+**Key** Configuration identity (MRCONFIGID), represented as a lowercase hex-encoded string.
+
+**Value** The initdata document that has this digest, or an empty string if it was not recorded. Nodes do not use this value when they admit a node.
+
+``nodes.tdx.runtime_measurements``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted (MRTD, RTMR0, RTMR1, RTMR2) tuples for new nodes allowed to join the network (Intel TDX only).
+RTMR0 measures what the host gives the guest before it boots: the memory map, the firmware's variables, and the ACPI and SMBIOS tables. ACPI tables carry code that the guest's kernel runs. RTMR0 differs with the guest's size, so each size is registered.
+RTMR1 measures the guest kernel, and RTMR2 measures the kernel's command line.
+A node whose tuple is not in this map cannot join, even if its MRTD is trusted.
+
+**Key** The tuple, represented as ``<mrtd>:<rtmr0>:<rtmr1>:<rtmr2>`` with each value in lowercase hex.
+
+**Value** Status represented as JSON.
+
+``nodes.tdx.tcb_policies``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The minimum platform state (TCB) for new nodes allowed to join the network (Intel TDX only).
+A node is checked against the entry for its FMSPC, or against the default entry if there is none.
+If neither exists, the node cannot join, so set a default entry before the first node joins.
+
+The minimum TCB evaluation data number is what enforces recent collateral, because Intel signs it.
+The TCB channel is informational: the node declares it, and the signed collateral does not confirm it.
+
+**Key** Intel FMSPC, represented as a lowercase hex string, or the empty string for the default entry.
+
+**Value** Minimum TCB evaluation data number, accepted TCB statuses (only ``UpToDate`` if empty) and TCB channel (``standard`` if not set), represented as JSON.
+
 ``nodes.node_join_policy``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

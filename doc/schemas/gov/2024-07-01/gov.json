@@ -1751,6 +1751,10 @@
         "virtual": {
           "$ref": "#/definitions/ServiceState.VirtualJoinPolicy",
           "description": "Policy applied to virtual nodes (insecure, intended for debugging)."
+        },
+        "tdx": {
+          "$ref": "#/definitions/ServiceState.TdxJoinPolicy",
+          "description": "Policy applied to nodes running in Intel TDX trust domains. Optional rather than required, so a client written against an earlier revision of this api-version still validates."
         }
       },
       "required": [
@@ -2328,6 +2332,49 @@
         "tcbVersions"
       ]
     },
+    "ServiceState.TdxJoinPolicy": {
+      "type": "object",
+      "description": "Join policy fields specific to nodes running on Intel TDX hardware.",
+      "properties": {
+        "measurements": {
+          "type": "array",
+          "description": "Acceptable MRTD values, the launch measurement of the Trust Domain.",
+          "items": {
+            "type": "string",
+            "format": "hex",
+            "pattern": "^[a-f0-9]{96}$"
+          }
+        },
+        "configId": {
+          "type": "object",
+          "description": "Collection of acceptable MRCONFIGID values, keyed by hex-encoded SHA-384 digest. The Intel TDX counterpart of SNP hostData, and 48 bytes rather than 32.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "tcbPolicies": {
+          "type": "object",
+          "description": "TCB floors keyed by FMSPC, the Intel platform model identifier. The empty key is the default applied to any platform without its own entry. A node whose platform has no entry cannot join unless there is a default.",
+          "additionalProperties": {
+            "$ref": "#/definitions/ServiceState.TdxTcbPolicy"
+          }
+        },
+        "runtimeMeasurements": {
+          "type": "array",
+          "description": "Acceptable (MRTD, RTMR0, RTMR1, RTMR2) tuples, each as \"<mrtd>:<rtmr0>:<rtmr1>:<rtmr2>\" in lowercase hex. RTMR0 measures what the host gives the guest before it boots, including its ACPI tables, and differs with the guest's size. RTMR1 measures the guest kernel and RTMR2 its command line; a node must present one of these as well as an acceptable MRTD and MRCONFIGID.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{96}:[a-f0-9]{96}:[a-f0-9]{96}:[a-f0-9]{96}$"
+          }
+        }
+      },
+      "required": [
+        "measurements",
+        "configId",
+        "tcbPolicies",
+        "runtimeMeasurements"
+      ]
+    },
     "ServiceState.TdxQuoteInfo": {
       "type": "object",
       "description": "Attestation information for Intel TDX Trust Domains.",
@@ -2353,6 +2400,31 @@
         }
       ],
       "x-ms-discriminator-value": "Intel_TDX_v1"
+    },
+    "ServiceState.TdxTcbPolicy": {
+      "type": "object",
+      "description": "The floor a joining Intel TDX node's platform must meet, set by the consortium rather than by each node's own configuration.",
+      "properties": {
+        "minimum_tcb_evaluation_data_number": {
+          "type": "integer",
+          "description": "Minimum acceptable Intel tcbEvaluationDataNumber. Intel increments this on every TCB recovery, so it is monotonic and expresses 'collateral at least this recent' in a way a status string cannot."
+        },
+        "accepted_tcb_statuses": {
+          "type": "array",
+          "description": "TCB statuses a joining node may present. Empty means UpToDate only.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tcb_channel": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "early"
+          ],
+          "description": "The collateral channel a joining node must declare. Informational: Intel's signed collateral does not name its channel, so the declaration cannot be checked. Use minimum_tcb_evaluation_data_number to require recent collateral."
+        }
+      }
     },
     "ServiceState.SnpQuoteInfo": {
       "type": "object",
