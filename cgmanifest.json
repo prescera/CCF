@@ -25,6 +25,16 @@
       "component": {
         "type": "git",
         "git": {
+          "repositoryUrl": "https://github.com/Phala-Network/dcap-qvl.git",
+          "commitHash": "3275c62225c1832b359163f922781ff4032ef572",
+          "tag": "v0.6.2"
+        }
+      }
+    },
+    {
+      "component": {
+        "type": "git",
+        "git": {
           "repositoryUrl": "https://github.com/iboB/picobench.git",
           "commitHash": "1fdd89f5f88885eb3c2a55f955f7ec46a4e841de",
           "tag": "v2.10.0"

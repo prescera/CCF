@@ -6,6 +6,7 @@
 #include "ccf/ds/quote_info.h"
 #include "ccf/pal/attestation.h"
 #include "ccf/pal/attestation_sev_snp.h"
+#include "ccf/pal/attestation_tdx.h"
 #include "ccf/pal/platform.h"
 #include "ccf/pal/snp_ioctl.h"
 #include "ds/files.h"
@@ -126,6 +127,14 @@ namespace ccf::pal
         return;
       }
 
+      case (ccf::pal::Platform::TDX):
+      {
+        // No endorsements servers: Intel collateral is per platform model and
+        // supplied locally from a signed bundle, not fetched per node.
+        tdx::generate_tdx_quote(report_data, endorsement_cb);
+        return;
+      }
+
       case (ccf::pal::Platform::Virtual):
       {
         generate_virtual_quote(
@@ -133,7 +142,6 @@ namespace ccf::pal
         return;
       }
       case (ccf::pal::Platform::SGX):
-      case (ccf::pal::Platform::TDX):
       case (ccf::pal::Platform::Unknown):
       default:
       {

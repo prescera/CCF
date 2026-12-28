@@ -285,13 +285,20 @@ install(TARGETS http_parser EXPORT ccf DESTINATION lib)
 # CCF platform agnostic library
 add_ccf_static_library(
   ccf_pal
-  SRCS ${CCF_DIR}/src/pal/attestation.cpp
+  SRCS ${CCF_DIR}/src/pal/attestation.cpp ${CCF_DIR}/src/pal/attestation_tdx.cpp
   LINK_LIBS ccfcrypto
 )
 target_include_directories(
   ccf_pal
   PRIVATE ${CCF_DIR}/3rdparty/internal/tee-attestation-verification/ffi/include
 )
+
+# The Intel TDX shim calls libtav over its C ABI. The symbols themselves arrive
+# through ccfcrypto, which links the aggregate Rust staticlib that tav-ffi is
+# built into (see cmake/ccf_rs.cmake); only the header is needed here. It is
+# PRIVATE because no CCF public header exposes a tav type, so an application
+# building against an installed CCF never needs it.
+target_include_directories(ccf_pal PRIVATE ${TAV_DIR}/crates/tav-ffi/include)
 
 # CCF js lib
 add_ccf_static_library(
@@ -681,6 +688,35 @@ if(BUILD_TESTS)
       LABELS snp
     )
     target_link_libraries(snp_attestation_test PRIVATE ccf_pal ccfcrypto)
+
+    add_unit_test(
+      tdx_verdict_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/tdx_verdict.cpp
+    )
+    target_link_libraries(tdx_verdict_test PRIVATE ccf_pal)
+
+    # The sample's collateral has expired, so the test replaces the verification
+    # time by wrapping libtav. Production code cannot set it.
+    add_unit_test(
+      tdx_admission_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/tdx_admission.cpp
+    )
+    target_include_directories(
+      tdx_admission_test
+      PRIVATE ${TAV_DIR}/crates/tav-ffi/include
+    )
+    target_compile_definitions(
+      tdx_admission_test
+      PRIVATE TDX_SAMPLE_DIR="${CCF_DIR}/3rdparty/test/dcap-qvl"
+    )
+    target_link_libraries(tdx_admission_test PRIVATE ccf uv)
+    target_link_options(
+      tdx_admission_test
+      PRIVATE
+        "LINKER:--wrap=tav_verify_quote"
+        "LINKER:--wrap=tav_verify_quote_with_collateral"
+        "LINKER:--wrap=tav_string_free"
+    )
 
     add_unit_test(map_test ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/map_test.cpp)
 
