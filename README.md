@@ -1,3 +1,11 @@
+> **This is a fork by Prescera Labs.** It is CCF 7.0.34 with support for Intel TDX, and the [Nautilus](https://github.com/prescera/nautilus) platform runs on it.
+> Our changes are on the `nautilus` branch. You can [compare it with upstream](https://github.com/prescera/CCF/compare/ccf-7.0.34...nautilus).
+>
+> The build needs a checkout of [tav](https://github.com/prescera/tee-attestation-verifier), which verifies the TDX quotes, in `../tee-attestation-verifier`, at the commit that [cmake/ccf_rs.cmake](cmake/ccf_rs.cmake) names.
+> [k8s-tdx/README.md](k8s-tdx/README.md) describes how to build the fork, run a node in a trust domain, and admit other nodes.
+>
+> The rest of this page is upstream's.
+
 # The Confidential Consortium Framework [![Continuous Integration](https://github.com/microsoft/CCF/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/microsoft/CCF/actions/workflows/ci.yml) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/7808/badge)](https://www.bestpractices.dev/projects/7808)
 
 The Confidential Consortium Framework (CCF) is an open-source framework for building a new category of secure, highly available, and performant applications that focus on multi-party compute and data.</p>

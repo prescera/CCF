@@ -1,3 +1,16 @@
+> **This repository is a fork that Nautilus uses.** This section is for security problems in the fork or in Nautilus. Report problems in upstream CCF to Microsoft, as described below.
+>
+> Report security problems privately through GitHub. Open the **Security** tab of this repository and choose **Report a vulnerability**, or go to <https://github.com/prescera/CCF/security/advisories/new>. You need a GitHub account. Only you and the maintainers can read the report.
+>
+> Do not open a public issue or pull request for a vulnerability. GitHub offers private reports only for public repositories. If the button is missing, ask a maintainer for a private way to report, and do not describe the problem in an issue.
+>
+> Include what you can of the following:
+>
+> - what is affected: the repository, component, and version or commit
+> - what the problem is, and what an attacker could do with it
+> - how to reproduce it: steps, configuration, a proof of concept
+> - whether it is already public, or has been reported elsewhere
+
 ## Security
 
 Microsoft takes the security of our software products and services seriously, which includes all source code repositories managed through our GitHub organizations, which include [Microsoft](https://github.com/Microsoft), [Azure](https://github.com/Azure), [DotNet](https://github.com/dotnet), [AspNet](https://github.com/aspnet), [Xamarin](https://github.com/xamarin), and [our GitHub organizations](https://opensource.microsoft.com/).
