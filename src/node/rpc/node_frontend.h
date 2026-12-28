@@ -14,6 +14,7 @@
 #include "ccf/node/quote.h"
 #include "ccf/odata_error.h"
 #include "ccf/pal/attestation.h"
+#include "ccf/pal/attestation_tdx.h"
 #include "ccf/reconfiguration_type.h"
 #include "ccf/version.h"
 #include "crypto/certs.h"
@@ -1749,8 +1750,25 @@ namespace ccf
             ctx.tx, attestation, recovering);
           break;
         }
-        case QuoteFormat::oe_sgx_v1:
         case QuoteFormat::intel_tdx_v1:
+        {
+          // This request creates or recovers a service. It fails if a value
+          // cannot be recorded: without them, no other TDX node could join.
+          const auto verdict = pal::tdx::verify(in.quote_info);
+          InternalTablesAccess::trust_node_tdx_config_id(
+            ctx.tx, pal::TdxConfigId(verdict.config_id.data), in.tdx_initdata);
+          InternalTablesAccess::trust_node_tdx_runtime_measurements(
+            ctx.tx,
+            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+            tdx_runtime_measurements_key(verdict).value());
+
+          // No UVM endorsements analogue: on Kata Confidential Containers the
+          // guest image is the operator's own, so no vendor publishes signed
+          // statements about it. The generic replacement is the code
+          // transparent statement path, which is platform-neutral.
+          break;
+        }
+        case QuoteFormat::oe_sgx_v1:
         {
           break;
         }

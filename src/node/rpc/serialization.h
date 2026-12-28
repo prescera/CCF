@@ -86,6 +86,7 @@ namespace ccf
     service_data,
     snp_security_policy,
     snp_uvm_endorsements,
+    tdx_initdata,
     sealing_recovery_data,
     pq_service_cert);
 

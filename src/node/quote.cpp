@@ -15,6 +15,10 @@
 #include "ccf/service/tables/node_join_policy.h"
 #include "ccf/service/tables/snp_measurements.h"
 #include "ccf/service/tables/tcb_verification.h"
+#include "ccf/service/tables/tdx_config_id.h"
+#include "ccf/service/tables/tdx_measurements.h"
+#include "ccf/service/tables/tdx_runtime_measurements.h"
+#include "ccf/service/tables/tdx_tcb_policy.h"
 #include "ccf/service/tables/uvm_endorsements.h"
 #include "ccf/service/tables/virtual_measurements.h"
 #include "crypto/cbor_helpers.h"
@@ -93,6 +97,15 @@ namespace ccf
         }
         break;
       }
+      case QuoteFormat::intel_tdx_v1:
+      {
+        if (!tx.ro<TdxMeasurements>(Tables::NODE_TDX_MEASUREMENTS)
+               ->has(pal::TdxAttestationMeasurement(quote_measurement)))
+        {
+          return QuoteVerificationResult::FailedMeasurementNotFound;
+        }
+        break;
+      }
       case QuoteFormat::amd_sev_snp_v1:
       {
         // Check for UVM endorsements first as they provide better
@@ -115,7 +128,6 @@ namespace ccf
         }
         break;
       }
-      case QuoteFormat::intel_tdx_v1:
       default:
       {
         throw std::logic_error(fmt::format(
@@ -124,6 +136,46 @@ namespace ccf
       }
     }
 
+    return QuoteVerificationResult::Verified;
+  }
+
+  // A TDX node must present an (MRTD, RTMR0, RTMR1, RTMR2) tuple governance
+  // registered: MRTD alone covers only the firmware. The ACPI tables that the
+  // host gives the guest are in RTMR0, and the kernel and its command line
+  // (debug switches included) in RTMR1 and RTMR2. See
+  // tdx_runtime_measurements.h.
+  QuoteVerificationResult verify_tdx_runtime_measurements_against_store(
+    ccf::kv::ReadOnlyTx& tx, const QuoteInfo& quote_info)
+  {
+    pal::tdx::Verdict verdict;
+    try
+    {
+      verdict = pal::tdx::verify(quote_info);
+    }
+    catch (const std::exception& e)
+    {
+      LOG_FAIL_FMT("Intel TDX: {}", e.what());
+      return QuoteVerificationResult::Failed;
+    }
+    const auto key = tdx_runtime_measurements_key(verdict);
+    if (!key.has_value())
+    {
+      LOG_FAIL_FMT("Intel TDX: the quote does not carry all four RTMRs");
+      return QuoteVerificationResult::Failed;
+    }
+    if (!is_tdx_runtime_measurement_allowed(tx, key.value()))
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: (MRTD, RTMR0, RTMR1, RTMR2) {} is not registered to join "
+        "this service{}",
+        key.value(),
+        is_tdx_runtime_measurement_allowed_with_other_rtmr0(tx, key.value()) ?
+          ". Only RTMR0 differs from a registered tuple: the host has given "
+          "the guest something else, such as another memory size, number of "
+          "vCPUs or ACPI table" :
+          "");
+      return QuoteVerificationResult::FailedMeasurementNotFound;
+    }
     return QuoteVerificationResult::Verified;
   }
 
@@ -325,7 +377,8 @@ namespace ccf
   {
     if (
       quote_info.format != QuoteFormat::amd_sev_snp_v1 &&
-      quote_info.format != QuoteFormat::insecure_virtual)
+      quote_info.format != QuoteFormat::insecure_virtual &&
+      quote_info.format != QuoteFormat::intel_tdx_v1)
     {
       throw std::logic_error(
         "Attempted to verify configuration identity for an unsupported "
@@ -340,22 +393,34 @@ namespace ccf
 
     bool accepted_policy = false;
 
-    // The attested value itself. HostData is a Sha256Hash, whose vector
-    // constructor would hash the claim rather than hold it.
-    const auto host_data = AttestationProvider::get_host_data(quote_info);
-    if (!host_data.has_value())
+    if (
+      quote_info.format == QuoteFormat::insecure_virtual ||
+      quote_info.format == QuoteFormat::amd_sev_snp_v1)
     {
-      return QuoteVerificationResult::FailedHostDataDigestNotFound;
+      // The attested value itself. HostData is a Sha256Hash, whose vector
+      // constructor would hash the claim rather than hold it.
+      const auto host_data = AttestationProvider::get_host_data(quote_info);
+      if (!host_data.has_value())
+      {
+        return QuoteVerificationResult::FailedHostDataDigestNotFound;
+      }
+      if (quote_info.format == QuoteFormat::insecure_virtual)
+      {
+        accepted_policy = tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA)
+                            ->contains(host_data.value());
+      }
+      else
+      {
+        accepted_policy =
+          tx.ro<SnpHostDataMap>(Tables::HOST_DATA)->has(host_data.value());
+      }
     }
-    if (quote_info.format == QuoteFormat::insecure_virtual)
+    else if (quote_info.format == QuoteFormat::intel_tdx_v1)
     {
-      accepted_policy = tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA)
-                          ->contains(host_data.value());
-    }
-    else
-    {
+      auto* accepted_policies_table =
+        tx.ro<TdxConfigIdMap>(Tables::NODE_TDX_CONFIG_ID);
       accepted_policy =
-        tx.ro<SnpHostDataMap>(Tables::HOST_DATA)->has(host_data.value());
+        accepted_policies_table->has(pal::TdxConfigId(config_id->data));
     }
 
     if (!accepted_policy)
@@ -366,9 +431,113 @@ namespace ccf
     return QuoteVerificationResult::Verified;
   }
 
+  // Whether a joining TDX node's platform is current enough for the consortium.
+  //
+  // Distinct from the appraisal libtav already performed, which answers "is
+  // this platform current according to Intel, under the policy *this node* was
+  // configured with". This answers "is that good enough for this service",
+  // using a floor the consortium set, so a node cannot admit itself by
+  // configuring a lax local policy or by presenting older collateral under
+  // which it still looks current.
+  QuoteVerificationResult verify_tdx_tcb_against_store(
+    ccf::kv::ReadOnlyTx& tx, const QuoteInfo& quote_info)
+  {
+    pal::tdx::Verdict verdict;
+    try
+    {
+      verdict = pal::tdx::verify(quote_info);
+    }
+    catch (const std::exception& e)
+    {
+      LOG_FAIL_FMT("Failed to verify attestation report: {}", e.what());
+      return QuoteVerificationResult::Failed;
+    }
+
+    auto* policies = tx.ro<TdxTcbPolicyMap>(Tables::TDX_TCB_POLICIES);
+
+    // An entry for this platform model, else the default entry under the empty
+    // key. If the consortium has set neither, no TDX node can join: admitting
+    // one would leave the choice of collateral to the node.
+    std::optional<TdxTcbPolicy> policy = std::nullopt;
+    try
+    {
+      policy = policies->get(verdict.fmspc);
+      if (!policy.has_value())
+      {
+        policy = policies->get("");
+      }
+    }
+    catch (const std::exception& e)
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: the TCB policy for FMSPC {} cannot be read, so this node "
+        "is refused: {}",
+        verdict.fmspc,
+        e.what());
+      return QuoteVerificationResult::Failed;
+    }
+    if (!policy.has_value())
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: no TCB policy is registered for FMSPC {} and there is no "
+        "default, so this node is refused",
+        verdict.fmspc);
+      return QuoteVerificationResult::FailedNoTcbPolicy;
+    }
+
+    if (
+      verdict.tcb_evaluation_data_number <
+      policy->minimum_tcb_evaluation_data_number)
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: node was appraised against TCB evaluation data number {}, "
+        "below the required minimum {}",
+        verdict.tcb_evaluation_data_number,
+        policy->minimum_tcb_evaluation_data_number);
+      return QuoteVerificationResult::FailedInvalidTcbVersion;
+    }
+
+    // The node declares the channel itself and the signed collateral does not
+    // name it, so this catches a misconfigured node, not a dishonest one. The
+    // number checked above is signed.
+    if (
+      !policy->tcb_channel.empty() &&
+      verdict.tcb_channel != policy->tcb_channel)
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: node was appraised against the {} collateral channel, but "
+        "this service requires {}",
+        verdict.tcb_channel,
+        policy->tcb_channel);
+      return QuoteVerificationResult::FailedInvalidTcbVersion;
+    }
+
+    // Empty means UpToDate only, rather than "anything goes".
+    const auto& accepted = policy->accepted_tcb_statuses;
+    const bool status_ok = accepted.empty() ?
+      verdict.tcb_status == "UpToDate" :
+      std::find(accepted.begin(), accepted.end(), verdict.tcb_status) !=
+        accepted.end();
+    if (!status_ok)
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: node presented TCB status {}, which this service does not "
+        "accept",
+        verdict.tcb_status);
+      return QuoteVerificationResult::FailedInvalidTcbVersion;
+    }
+
+    return QuoteVerificationResult::Verified;
+  }
+
   QuoteVerificationResult verify_tcb_version_against_store(
     ccf::kv::ReadOnlyTx& tx, const QuoteInfo& quote_info)
   {
+    if (quote_info.format == QuoteFormat::intel_tdx_v1)
+    {
+      return verify_tdx_tcb_against_store(tx, quote_info);
+    }
+
     if (quote_info.format != QuoteFormat::amd_sev_snp_v1)
     {
       return QuoteVerificationResult::Verified;
@@ -747,6 +916,15 @@ namespace ccf
     if (rc != QuoteVerificationResult::Verified)
     {
       return rc;
+    }
+
+    if (quote_info.format == QuoteFormat::intel_tdx_v1)
+    {
+      rc = verify_tdx_runtime_measurements_against_store(tx, quote_info);
+      if (rc != QuoteVerificationResult::Verified)
+      {
+        return rc;
+      }
     }
 
     rc = verify_tcb_version_against_store(tx, quote_info);

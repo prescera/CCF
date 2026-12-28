@@ -3620,6 +3620,7 @@ namespace ccf
       create_params.snp_uvm_endorsements = snp_uvm_endorsements;
       create_params.snp_security_policy =
         config.attestation.environment.security_policy;
+      create_params.tdx_initdata = config.attestation.environment.tdx_initdata;
 
       create_params.node_info_network = config.network;
       create_params.node_data = startup_inputs.node_data;

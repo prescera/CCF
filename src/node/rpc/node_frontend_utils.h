@@ -63,6 +63,13 @@ namespace ccf
         return std::make_pair(
           HTTP_STATUS_UNAUTHORIZED, "Quote TCB version is too low");
       }
+      case QuoteVerificationResult::FailedNoTcbPolicy:
+      {
+        return std::make_pair(
+          HTTP_STATUS_UNAUTHORIZED,
+          "No TCB policy is registered for this node's platform, and there is "
+          "no default");
+      }
       default:
       {
         throw std::logic_error(fmt::format(

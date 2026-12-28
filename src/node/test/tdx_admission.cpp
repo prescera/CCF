@@ -2,8 +2,9 @@
 // Licensed under the Apache 2.0 License.
 
 // Which TDX nodes may start and join. The code under test is the node's own:
-// pal::tdx::verify(), which verifies a quote, and NodeState::create(), which a
-// node runs at Start, Join and Recover.
+// AttestationProvider::verify_quote_against_store(), which decides on a join,
+// NodeState::create(), which a node runs at Start, Join and Recover, and the
+// endpoints that create a service and let a node join it.
 //
 // The evidence is a genuine quote with its Intel collateral (see
 // 3rdparty/test/dcap-qvl), verified by the real libtav. The collateral has
@@ -17,7 +18,10 @@
 #include "ccf/ds/hex.h"
 #include "ccf/node/quote.h"
 #include "ccf/pal/attestation_tdx.h"
+#include "ccf/service/tables/node_join_policy.h"
 #include "ccf/service/tables/tdx_config_id.h"
+#include "ccf/service/tables/tdx_measurements.h"
+#include "ccf/service/tables/tdx_runtime_measurements.h"
 #include "ccf/service/tables/tdx_tcb_policy.h"
 #include "crypto/certs.h"
 #include "ds/files.h"
@@ -25,6 +29,8 @@
 #include "kv/store.h"
 #include "node/node_state.h"
 #include "node/rpc/member_frontend.h"
+#include "node/rpc/node_frontend.h"
+#include "node/rpc/node_frontend_utils.h"
 #include "node/rpc/test/node_stub.h"
 
 #include <cstdlib>
@@ -40,6 +46,7 @@
 #include <doctest/doctest.h>
 
 using namespace ccf;
+using Result = QuoteVerificationResult;
 
 namespace
 {
@@ -57,6 +64,7 @@ namespace
 
   // What a libtav function returns instead of its own code, with its output
   // unchanged. An error must be refused even if the output looks good.
+  std::optional<int32_t> verify_code;
   std::optional<int32_t> generate_code;
   std::optional<int32_t> export_code;
 
@@ -117,7 +125,7 @@ extern "C"
       verdict = parsed.dump();
     }
     *out_json = strdup(verdict.c_str());
-    return rc;
+    return verify_code.value_or(rc);
   }
 
   int32_t __wrap_tav_verify_quote_with_collateral(
@@ -248,6 +256,7 @@ namespace
       edit_verdict = nullptr;
       verification_time = sample_time;
       use_real_bundle = false;
+      verify_code.reset();
       generate_code.reset();
       export_code.reset();
     }
@@ -267,6 +276,166 @@ namespace
     std::numeric_limits<int32_t>::min(),
     std::numeric_limits<int32_t>::max()};
 
+  // Endorsements that overflow the stack of a parser without a depth limit.
+  std::string nested_endorsements(size_t depth)
+  {
+    return R"({"channel":"standard","collateral":)" + std::string(depth, '[') +
+      std::string(depth, ']') + "}";
+  }
+
+  std::vector<uint8_t> flipped(std::vector<uint8_t> v)
+  {
+    v[0] ^= 1;
+    return v;
+  }
+
+  const std::vector<uint8_t> node_key(120, 1);
+
+  void bind_to_node_key(nlohmann::json& verdict)
+  {
+    auto report_data = ccf::crypto::Sha256Hash(node_key).hex_str();
+    report_data.resize(128, '0');
+    verdict["claims"]["report_data"] = report_data;
+  }
+
+  // What governance registered. By default, all that the sample needs.
+  struct Registered
+  {
+    std::vector<uint8_t> config_id;
+    std::vector<uint8_t> mrtd;
+    std::vector<std::string> tuples;
+    std::map<std::string, TdxTcbPolicy> tcb_policies;
+    std::optional<std::string> node_join_policy;
+
+    Registered(const pal::tdx::Verdict& v) :
+      config_id(v.config_id.data),
+      mrtd(v.launch_measurement.data),
+      tuples({tdx_runtime_measurements_key(
+        v.launch_measurement.data,
+        v.runtime_measurements[0],
+        v.runtime_measurements[1],
+        v.runtime_measurements[2])}),
+      tcb_policies({{"", {v.tcb_evaluation_data_number, {}, "standard"}}})
+    {}
+  };
+
+  Result admit(
+    const QuoteInfo& quote,
+    const Registered& registered,
+    const std::vector<uint8_t>& key = node_key,
+    const std::optional<std::vector<uint8_t>>& statement = std::nullopt,
+    const std::shared_ptr<NetworkIdentitySubsystemInterface>& service = nullptr,
+    const std::optional<std::string>& raw_tcb_policy = std::nullopt)
+  {
+    kv::Store store;
+    store.set_encryptor(std::make_shared<kv::NullTxEncryptor>());
+    auto tx = store.create_tx();
+    tx.rw<TdxConfigIdMap>(Tables::NODE_TDX_CONFIG_ID)
+      ->put(pal::TdxConfigId(registered.config_id), "");
+    tx.rw<TdxMeasurements>(Tables::NODE_TDX_MEASUREMENTS)
+      ->put(
+        pal::TdxAttestationMeasurement(registered.mrtd),
+        CodeStatus::ALLOWED_TO_JOIN);
+    for (const auto& tuple : registered.tuples)
+    {
+      tx.rw<TdxRuntimeMeasurements>(Tables::NODE_TDX_RUNTIME_MEASUREMENTS)
+        ->put(tuple, CodeStatus::ALLOWED_TO_JOIN);
+    }
+    for (const auto& [fmspc, policy] : registered.tcb_policies)
+    {
+      tx.rw<TdxTcbPolicyMap>(Tables::TDX_TCB_POLICIES)->put(fmspc, policy);
+    }
+    if (raw_tcb_policy.has_value())
+    {
+      const kv::untyped::SerialisedEntry default_fmspc;
+      tx.rw<kv::untyped::Map>(Tables::TDX_TCB_POLICIES)
+        ->put(default_fmspc, {raw_tcb_policy->begin(), raw_tcb_policy->end()});
+    }
+    if (registered.node_join_policy.has_value())
+    {
+      tx.rw<CodeUpdatePolicy>(Tables::NODE_JOIN_POLICY)
+        ->put(registered.node_join_policy.value());
+    }
+    REQUIRE(tx.commit() == kv::CommitResult::SUCCESS);
+
+    auto read_tx = store.create_read_only_tx();
+    pal::PlatformAttestationMeasurement measurement;
+    return AttestationProvider::verify_quote_against_store(
+      read_tx, quote, key, measurement, statement, service);
+  }
+}
+
+TEST_CASE_FIXTURE(Fixture, "A genuine quote passes every check but the key")
+{
+  const auto quote = sample_quote();
+  const auto verdict = pal::tdx::verify(quote);
+  CHECK(verdict.tcb_status == "UpToDate");
+  CHECK(verdict.tcb_evaluation_data_number == 17);
+  CHECK(verdict.fmspc == "b0c06f000000");
+
+  // Nobody here has the key the sample was made for, so the last check fails.
+  CHECK(admit(quote, verdict) == Result::FailedInvalidQuotedPublicKey);
+}
+
+TEST_CASE_FIXTURE(Fixture, "A node that meets every condition is admitted")
+{
+  const auto quote = sample_quote();
+  edit_verdict = bind_to_node_key;
+  const auto verdict = pal::tdx::verify(quote);
+
+  CHECK(admit(quote, verdict) == Result::Verified);
+  CHECK(
+    admit(quote, verdict, flipped(node_key)) ==
+    Result::FailedInvalidQuotedPublicKey);
+}
+
+TEST_CASE_FIXTURE(Fixture, "Each registered value is required")
+{
+  const auto quote = sample_quote();
+  const auto verdict = pal::tdx::verify(quote);
+  Registered registered(verdict);
+
+  SUBCASE("MRCONFIGID")
+  {
+    registered.config_id = flipped(registered.config_id);
+    CHECK(admit(quote, registered) == Result::FailedInvalidHostData);
+  }
+
+  SUBCASE("MRTD")
+  {
+    registered.mrtd = flipped(registered.mrtd);
+    CHECK(admit(quote, registered) == Result::FailedMeasurementNotFound);
+  }
+
+  SUBCASE("No tuple")
+  {
+    registered.tuples.clear();
+    CHECK(admit(quote, registered) == Result::FailedMeasurementNotFound);
+  }
+
+  SUBCASE("Tuples with another RTMR0, RTMR1 or RTMR2")
+  {
+    const auto& rtmrs = verdict.runtime_measurements;
+    registered.tuples = {
+      tdx_runtime_measurements_key(
+        registered.mrtd, flipped(rtmrs[0]), rtmrs[1], rtmrs[2]),
+      tdx_runtime_measurements_key(
+        registered.mrtd, rtmrs[0], flipped(rtmrs[1]), rtmrs[2]),
+      tdx_runtime_measurements_key(
+        registered.mrtd, rtmrs[0], rtmrs[1], flipped(rtmrs[2]))};
+    CHECK(admit(quote, registered) == Result::FailedMeasurementNotFound);
+  }
+
+  SUBCASE("A tuple without RTMR0")
+  {
+    const auto& rtmrs = verdict.runtime_measurements;
+    registered.tuples = {fmt::format(
+      "{}:{}:{}",
+      ccf::ds::to_hex(registered.mrtd),
+      ccf::ds::to_hex(rtmrs[1]),
+      ccf::ds::to_hex(rtmrs[2]))};
+    CHECK(admit(quote, registered) == Result::FailedMeasurementNotFound);
+  }
 }
 
 // What the node logs during a test case.
@@ -297,9 +466,207 @@ struct Log
   }
 };
 
+// The host chooses the guest's size and ACPI tables. Each choice gives another
+// RTMR0 and changes no other value of the quote.
+TEST_CASE_FIXTURE(
+  Fixture, "A node with another RTMR0 is refused, and the log says why")
+{
+  Log logged;
+  auto& log = logged.text;
+
+  const auto quote = sample_quote();
+  edit_verdict = bind_to_node_key;
+  const Registered registered(pal::tdx::verify(quote));
+  REQUIRE(admit(quote, registered) == Result::Verified);
+
+  const std::string reason = "Only RTMR0 differs from a registered tuple";
+  SUBCASE("Another memory size, number of vCPUs or ACPI table")
+  {
+    for (const std::string guest : {"8 GiB", "4 vCPUs", "an extra ACPI table"})
+    {
+      const auto rtmr0 = ccf::ds::to_hex(crypto::make_hash_provider()->hash(
+        reinterpret_cast<const uint8_t*>(guest.data()),
+        guest.size(),
+        crypto::MDType::SHA384));
+      edit_verdict = [&](nlohmann::json& v) {
+        bind_to_node_key(v);
+        v["claims"]["runtime_measurements"][0] = rtmr0;
+      };
+      log.clear();
+      CHECK(admit(quote, registered) == Result::FailedMeasurementNotFound);
+      CHECK(log.find(rtmr0) != std::string::npos);
+      CHECK(log.find(reason) != std::string::npos);
+    }
+  }
+
+  SUBCASE("Another kernel or command line has another reason")
+  {
+    for (const size_t i : {1, 2})
+    {
+      edit_verdict = [&](nlohmann::json& v) {
+        bind_to_node_key(v);
+        v["claims"]["runtime_measurements"][i] = std::string(96, '1');
+      };
+      log.clear();
+      CHECK(admit(quote, registered) == Result::FailedMeasurementNotFound);
+      CHECK(log.find("is not registered to join") != std::string::npos);
+      CHECK(log.find(reason) == std::string::npos);
+    }
+  }
+}
+
+// Governance refuses such policies, but another constitution may store one.
+TEST_CASE_FIXTURE(Fixture, "A TCB policy that cannot be read admits no node")
+{
+  const Log log;
+  const auto quote = sample_quote();
+  edit_verdict = bind_to_node_key;
+  const Registered registered(pal::tdx::verify(quote));
+
+  for (const std::string bad :
+       {R"({"minimum_tcb_evaluation_data_number": 4294967296})",
+        R"({"minimum_tcb_evaluation_data_number": 18446744073709551615})",
+        R"({"minimum_tcb_evaluation_data_number": -1})",
+        R"({"minimum_tcb_evaluation_data_number": 1.5})",
+        R"({"minimum_tcb_evaluation_data_number": null})",
+        R"({"accepted_tcb_statuses": null})",
+        R"({"tcb_channel": null})"})
+  {
+    CAPTURE(bad);
+    CHECK_THROWS(nlohmann::json::parse(bad).get<TdxTcbPolicy>());
+    CHECK(
+      admit(quote, registered, node_key, std::nullopt, nullptr, bad) ==
+      Result::Failed);
+    CHECK(log.text.find("cannot be read") != std::string::npos);
+  }
+  CHECK(
+    log.text.find("is -1, which is not an integer from 0 to 4294967295") !=
+    std::string::npos);
+  CHECK(
+    nlohmann::json::parse(
+      R"({"minimum_tcb_evaluation_data_number":4294967295})")
+      .get<TdxTcbPolicy>()
+      .minimum_tcb_evaluation_data_number == 4294967295);
+}
+
+TEST_CASE_FIXTURE(Fixture, "The TCB policy is enforced")
+{
+  const auto quote = sample_quote();
+  const auto verdict = pal::tdx::verify(quote);
+  const auto number = verdict.tcb_evaluation_data_number;
+  Registered registered(verdict);
+  auto& policies = registered.tcb_policies;
+
+  // The error of the check after this one.
+  const auto passed = Result::FailedInvalidQuotedPublicKey;
+
+  SUBCASE("Default minimum above the node's number")
+  {
+    policies[""].minimum_tcb_evaluation_data_number = number + 1;
+    CHECK(admit(quote, registered) == Result::FailedInvalidTcbVersion);
+  }
+
+  SUBCASE("The platform's own entry replaces the default")
+  {
+    policies[verdict.fmspc] = {number + 1, {}, "standard"};
+    CHECK(admit(quote, registered) == Result::FailedInvalidTcbVersion);
+
+    policies[""].minimum_tcb_evaluation_data_number = number + 1;
+    policies[verdict.fmspc] = {number, {}, "standard"};
+    CHECK(admit(quote, registered) == passed);
+  }
+
+  SUBCASE("Status")
+  {
+    policies[""].accepted_tcb_statuses = {"SWHardeningNeeded"};
+    CHECK(admit(quote, registered) == Result::FailedInvalidTcbVersion);
+    policies[""].accepted_tcb_statuses = {"SWHardeningNeeded", "UpToDate"};
+    CHECK(admit(quote, registered) == passed);
+
+    // An empty list accepts UpToDate only.
+    policies[""].accepted_tcb_statuses = {};
+    edit_verdict = [](nlohmann::json& v) {
+      v["tcb_status"] = "SWHardeningNeeded";
+    };
+    CHECK(admit(quote, registered) == Result::FailedInvalidTcbVersion);
+
+    // A status other than UpToDate is not a grace window: it is governance's
+    // to accept.
+    policies[""].accepted_tcb_statuses = {"SWHardeningNeeded"};
+    CHECK(admit(quote, registered) == passed);
+  }
+
+  SUBCASE("Declared channel")
+  {
+    policies[""].tcb_channel = "early";
+    CHECK(admit(quote, registered) == Result::FailedInvalidTcbVersion);
+  }
+
+  SUBCASE("No policy")
+  {
+    policies.clear();
+    CHECK(admit(quote, registered) == Result::FailedNoTcbPolicy);
+
+    policies["00a06d080000"] = {number, {}, "standard"};
+    CHECK(admit(quote, registered) == Result::FailedNoTcbPolicy);
+
+    const auto [status, message] =
+      quote_verification_error(Result::FailedNoTcbPolicy);
+    CHECK(status == HTTP_STATUS_UNAUTHORIZED);
+    CHECK(message.starts_with("No TCB policy is registered"));
+  }
+}
+
+TEST_CASE_FIXTURE(Fixture, "Evidence that does not verify is refused")
+{
+  auto quote = sample_quote();
+  const Registered registered(pal::tdx::verify(quote));
+
+  SUBCASE("Changed quote")
+  {
+    // The first byte of report_data in a version 4 quote.
+    quote.quote[48 + 520] ^= 1;
+    CHECK(admit(quote, registered) == Result::Failed);
+  }
+
+  SUBCASE("Truncated quote")
+  {
+    quote.quote.resize(100);
+    CHECK(admit(quote, registered) == Result::Failed);
+  }
+
+  SUBCASE("Expired collateral")
+  {
+    constexpr uint64_t one_year = 365 * 24 * 60 * 60;
+    verification_time = sample_time + one_year;
+    CHECK(admit(quote, registered) == Result::Failed);
+  }
+
+  SUBCASE("Debug TD")
+  {
+    edit_verdict = [](nlohmann::json& v) { v["claims"]["debug"] = true; };
+    CHECK(admit(quote, registered) == Result::Failed);
+  }
+}
+
+// The node's own policy file can refuse more than governance does, but cannot
+// admit a node by itself.
 namespace
 {
   constexpr uint64_t one_day = 24 * 60 * 60;
+
+  std::string policy_with_window(
+    const std::string& window, const std::vector<std::string>& statuses)
+  {
+    return nlohmann::json{
+      {"accepted_tcb_statuses", statuses},
+      {"freshness",
+       {{window,
+         {{"mode", "grace"},
+          {"until", sample_time + 10 * 365 * one_day},
+          {"max_age", 10 * 365 * one_day}}}}}}
+      .dump();
+  }
 
   // A signed bundle on disk, with the sample's collateral.
   struct Bundle : Fixture
@@ -365,6 +732,30 @@ namespace
 }
 
 TEST_CASE_FIXTURE(
+  Bundle, "An expired bundle admits no node, whatever the policy file says")
+{
+  edit_verdict = bind_to_node_key;
+  auto quote = sample_quote();
+  quote.endorsements.clear();
+  const Registered registered(pal::tdx::verify(quote));
+  const auto window = policy_with_window("collateral_expiry", {"UpToDate"});
+
+  for (const auto& policy : {std::optional<std::string>(), {window}})
+  {
+    CAPTURE(policy.has_value());
+    set_policy(policy);
+    verification_time = sample_time;
+    CHECK(admit(quote, registered) == Result::Verified);
+    verification_time = expires_at + one_day;
+    CHECK(admit(quote, registered) == Result::Failed);
+  }
+
+  // It is CCF that refuses the last one: libtav accepts it.
+  CHECK_THROWS_WITH(
+    pal::tdx::verify(quote), doctest::Contains("collateral_expiry"));
+}
+
+TEST_CASE_FIXTURE(
   Bundle, "A quote is verified against its own endorsements, not the bundle")
 {
   auto quote = sample_quote();
@@ -389,6 +780,76 @@ TEST_CASE_FIXTURE(
   set_policy(std::nullopt);
   CHECK_NOTHROW(pal::tdx::verify(quote));
   CHECK_THROWS(pal::tdx::verify(without));
+}
+
+TEST_CASE_FIXTURE(
+  Fixture, "The policy file and governance write TCB statuses the same way")
+{
+  // Intel's spelling. libtav refuses a policy with a status that it does not
+  // know.
+  const std::vector<std::string> statuses = {
+    "UpToDate",
+    "SWHardeningNeeded",
+    "ConfigurationNeeded",
+    "ConfigurationAndSWHardeningNeeded",
+    "OutOfDate",
+    "OutOfDateConfigurationNeeded",
+    "Revoked"};
+  pal::tdx::set_collateral_config(
+    {.bundle_dir = "unused",
+     .syncer_pubkey_hex = std::string(64, '0'),
+     .policy_json =
+       nlohmann::json{{"accepted_tcb_statuses", statuses}}.dump()});
+  CHECK(pal::tdx::verify(sample_quote()).tcb_status == "UpToDate");
+}
+
+TEST_CASE_FIXTURE(Fixture, "A TCB status under a grace window is refused")
+{
+  edit_verdict = bind_to_node_key;
+  const auto quote = sample_quote();
+  const Registered registered(pal::tdx::verify(quote));
+  const auto set_policy = [](const std::string& policy) {
+    pal::tdx::set_collateral_config(
+      {.bundle_dir = "unused",
+       .syncer_pubkey_hex = std::string(64, '0'),
+       .policy_json = policy});
+  };
+
+  // The window is there, but this quote does not need it.
+  set_policy(policy_with_window("tcb_recovery", {"UpToDate"}));
+  CHECK(admit(quote, registered) == Result::Verified);
+
+  // The quote's status is not in the file's list, so only the window lets it
+  // pass.
+  set_policy(policy_with_window("tcb_recovery", {"OutOfDate"}));
+  CHECK(admit(quote, registered) == Result::Failed);
+  CHECK_THROWS_WITH(pal::tdx::verify(quote), doctest::Contains("tcb_recovery"));
+
+  // Without the window, libtav refuses it.
+  set_policy(R"({"accepted_tcb_statuses": ["OutOfDate"]})");
+  CHECK(admit(quote, registered) == Result::Failed);
+}
+
+TEST_CASE_FIXTURE(Fixture, "Every error code of libtav is a refusal")
+{
+  edit_verdict = bind_to_node_key;
+  auto quote = sample_quote();
+  const Registered registered(pal::tdx::verify(quote));
+
+  SUBCASE("With the endorsements of the quote") {}
+
+  SUBCASE("With the bundle of this node")
+  {
+    quote.endorsements.clear();
+  }
+
+  CHECK(admit(quote, registered) == Result::Verified);
+  for (const auto code : error_codes)
+  {
+    CAPTURE(code);
+    verify_code = code;
+    CHECK(admit(quote, registered) == Result::Failed);
+  }
 }
 
 // What a node checks about itself before it creates, joins or recovers a
@@ -756,4 +1217,256 @@ TEST_CASE_FIXTURE(Fixture, "The governance API follows its schema")
   CHECK(
     names(policy) ==
     names(schema.at("ServiceState.TdxTcbPolicy").at("properties")));
+}
+
+// The endpoints that create a service and let a node join it, on a node whose
+// quote is the sample.
+namespace
+{
+  struct Service : Bundle
+  {
+    struct Operation : StubNodeOperation
+    {
+      NetworkState network;
+      StubRuntime runtime;
+      NodeState node{
+        std::make_shared<StubTransport>(),
+        network,
+        std::make_shared<StubSessions>(),
+        crypto::CurveID::SECP384R1,
+        runtime,
+        std::make_shared<StubLedger>()};
+      RecoveryDecisionProtocolSubsystem protocol{&node};
+
+      bool is_in_initialised_state() const override
+      {
+        return true;
+      }
+
+      RecoveryDecisionProtocolSubsystem& recovery_decision_protocol() override
+      {
+        return protocol;
+      }
+
+      // As NodeState::verify_quote
+      QuoteVerificationResult verify_quote(
+        kv::ReadOnlyTx& tx,
+        const QuoteInfo& quote_info,
+        const std::vector<uint8_t>& expected_node_public_key_der,
+        pal::PlatformAttestationMeasurement& measurement,
+        const std::optional<std::vector<uint8_t>>& code_transparent_statement,
+        std::shared_ptr<NetworkIdentitySubsystemInterface>
+          network_identity_subsystem) override
+      {
+        return AttestationProvider::verify_quote_against_store(
+          tx,
+          quote_info,
+          expected_node_public_key_der,
+          measurement,
+          code_transparent_statement,
+          network_identity_subsystem);
+      }
+    };
+
+    struct Context : AbstractNodeContext
+    {
+      NodeId node_id;
+
+      Context()
+      {
+        install_subsystem(std::make_shared<Operation>());
+        install_subsystem(std::make_shared<StubGovernanceEffects>());
+        install_subsystem(std::make_shared<StubNodeStateCache>());
+      }
+
+      NodeId get_node_id() const override
+      {
+        return node_id;
+      }
+    };
+
+    NetworkState network;
+    Context context;
+    std::unique_ptr<NodeRpcFrontend> frontend;
+    crypto::ECKeyPairPtr key = crypto::make_ec_key_pair();
+    std::string valid_from = ccf::ds::to_x509_time_string(
+      std::chrono::system_clock::now() - std::chrono::hours(1));
+    std::string valid_to = crypto::compute_cert_valid_to_string(valid_from, 1);
+
+    Service()
+    {
+      network.tables->set_encryptor(std::make_shared<kv::NullTxEncryptor>());
+      network.identity = std::make_unique<NetworkIdentity>(
+        "CN=Service",
+        crypto::service_identity_curve_choice,
+        crypto::MLDSAParameterSet::ML_DSA_65,
+        valid_from,
+        1);
+      network.ledger_secrets = std::make_shared<LedgerSecrets>();
+      network.ledger_secrets->init();
+      context.node_id = compute_node_id_from_kp(key);
+      frontend = std::make_unique<NodeRpcFrontend>(network, context);
+      frontend->open();
+    }
+
+    std::pair<int, std::string> post(
+      const std::string& path,
+      const nlohmann::json& body,
+      const crypto::ECKeyPairPtr& caller)
+    {
+      ::http::Request request("/" + path, HTTP_POST);
+      const auto serialised = body.dump();
+      request.set_body(serialised);
+      auto session = std::make_shared<SessionContext>(
+        InvalidSessionId,
+        caller->self_sign("CN=Node", valid_from, valid_to).raw());
+      auto ctx = make_rpc_context(session, request.build_request());
+      frontend->process(ctx);
+      const auto& response = ctx->get_response_body();
+      return {
+        ctx->get_response_status(),
+        std::string(response.begin(), response.end())};
+    }
+
+    std::pair<int, std::string> create()
+    {
+      CreateNetworkNodeToNode::In in;
+      in.node_id = context.node_id;
+      in.certificate_signing_request = key->create_csr("CN=Node");
+      in.node_endorsed_certificate =
+        key->self_sign("CN=Node", valid_from, valid_to);
+      in.public_key = key->public_key_pem();
+      in.service_cert = network.identity->cert;
+      in.pq_service_cert = network.identity->pq_cert;
+      in.quote_info = sample_quote();
+      in.public_encryption_key = key->public_key_pem();
+      in.measurement = sample_measurement;
+      in.tdx_initdata = initdata;
+      in.create_txid = {2, 1};
+      in.genesis_info = CreateNetworkNodeToNode::GenesisInfo{
+        {}, "", {0, ConsensusType::CFT, std::nullopt}};
+      return post("create", in, key);
+    }
+
+    // Whether a node with the sample's quote and its own bundle can join.
+    std::pair<int, std::string> join(
+      const std::string& address,
+      const std::function<void(nlohmann::json&)>& edit = nullptr,
+      const std::string& endorsements = "")
+    {
+      const auto joiner = crypto::make_ec_key_pair();
+      edit_verdict = [&edit,
+                      der = joiner->public_key_der()](nlohmann::json& verdict) {
+        auto report_data = crypto::Sha256Hash(der).hex_str();
+        report_data.resize(128, '0');
+        verdict["claims"]["report_data"] = report_data;
+        if (edit != nullptr)
+        {
+          edit(verdict);
+        }
+      };
+      JoinNetworkNodeToNode::In in;
+      in.node_info_network.node_to_node_interface.published_address = address;
+      in.quote_info = sample_quote();
+      in.quote_info.endorsements.assign(
+        endorsements.begin(), endorsements.end());
+      in.public_encryption_key = joiner->public_key_pem();
+      in.mldsa_supported = crypto::mldsa_supported();
+      const auto response = post("join", in, joiner);
+      edit_verdict = nullptr;
+      return response;
+    }
+
+    const pal::PlatformAttestationMeasurement sample_measurement =
+      pal::tdx::verify(sample_quote()).launch_measurement;
+  };
+}
+
+TEST_CASE_FIXTURE(
+  Service, "Creating a service registers the values of its first node")
+{
+  const auto verdict = pal::tdx::verify(sample_quote());
+  const auto [status, body] = create();
+  INFO(body);
+  REQUIRE(status == HTTP_STATUS_OK);
+
+  auto tx = network.tables->create_read_only_tx();
+  CHECK(tx.ro<TdxMeasurements>(Tables::NODE_TDX_MEASUREMENTS)
+          ->has(pal::TdxAttestationMeasurement(verdict.launch_measurement)));
+  CHECK(
+    tx.ro<TdxConfigIdMap>(Tables::NODE_TDX_CONFIG_ID)
+      ->get(pal::TdxConfigId(verdict.config_id.data)) == initdata);
+  const auto& rtmrs = verdict.runtime_measurements;
+  CHECK(tx.ro<TdxRuntimeMeasurements>(Tables::NODE_TDX_RUNTIME_MEASUREMENTS)
+          ->has(fmt::format(
+            "{}:{}:{}:{}",
+            verdict.launch_measurement.hex_str(),
+            ccf::ds::to_hex(rtmrs[0]),
+            ccf::ds::to_hex(rtmrs[1]),
+            ccf::ds::to_hex(rtmrs[2]))));
+}
+
+TEST_CASE_FIXTURE(
+  Service, "A second node joins only with the RTMR0 of the first")
+{
+  REQUIRE(create().first == HTTP_STATUS_OK);
+  {
+    auto tx = network.tables->create_tx();
+    tx.rw<TdxTcbPolicyMap>(Tables::TDX_TCB_POLICIES)
+      ->put("", {17, {}, "standard"});
+    REQUIRE(tx.commit() == kv::CommitResult::SUCCESS);
+  }
+
+  const auto [status, body] =
+    join("first.example:8081", [](nlohmann::json& verdict) {
+      verdict["claims"]["runtime_measurements"][0] = std::string(96, '1');
+    });
+  CHECK(status == HTTP_STATUS_UNAUTHORIZED);
+  CHECK(body.find("Quote does not contain known enclave measurement") != npos);
+
+  CHECK(join("first.example:8081").first == HTTP_STATUS_OK);
+}
+
+TEST_CASE_FIXTURE(
+  Service, "A service is not created if its first node's values are missing")
+{
+  verify_code = TAV_ERR_VERIFY;
+  const auto [status, body] = create();
+  CHECK(status == HTTP_STATUS_INTERNAL_SERVER_ERROR);
+  CHECK(body.find("attestation verification failed") != npos);
+
+  auto tx = network.tables->create_read_only_tx();
+  CHECK_FALSE(tx.ro(network.service)->get().has_value());
+  CHECK_FALSE(tx.ro(network.nodes)->has(context.node_id));
+}
+
+TEST_CASE_FIXTURE(Service, "Deeply nested endorsements are refused")
+{
+  REQUIRE(create().first == HTTP_STATUS_OK);
+  for (const size_t depth : {100, 20'000, 350'000})
+  {
+    CAPTURE(depth);
+    CHECK(
+      join("first.example:8081", nullptr, nested_endorsements(depth)).first ==
+      HTTP_STATUS_UNAUTHORIZED);
+  }
+}
+
+TEST_CASE_FIXTURE(Service, "No node joins on an expired bundle")
+{
+  REQUIRE(create().first == HTTP_STATUS_OK);
+  {
+    auto tx = network.tables->create_tx();
+    tx.rw<TdxTcbPolicyMap>(Tables::TDX_TCB_POLICIES)
+      ->put("", {17, {}, "standard"});
+    REQUIRE(tx.commit() == kv::CommitResult::SUCCESS);
+  }
+
+  set_policy(policy_with_window("collateral_expiry", {"UpToDate"}));
+  const auto [status, body] = join("first.example:8081");
+  INFO(body);
+  CHECK(status == HTTP_STATUS_OK);
+
+  verification_time = expires_at + one_day;
+  CHECK(join("second.example:8081").first == HTTP_STATUS_UNAUTHORIZED);
 }
