@@ -1,10 +1,10 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the Apache 2.0 License.
 #
-import hmac
-import itertools
 import hashlib
+import hmac
 import http
+import itertools
 import json
 import os
 import random

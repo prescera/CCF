@@ -229,6 +229,46 @@ The minimum trusted TCB version for new nodes allowed to join the network (:doc:
     :project: CCF
     :members:
 
+``nodes.tdx.measurements``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted launch measurements (MRTD) for new nodes allowed to join the network (Intel TDX only).
+
+**Key** Measurement (MRTD), represented as a lowercase hex-encoded string.
+
+**Value** Status represented as JSON.
+
+``nodes.tdx.config_id``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted configuration identities (MRCONFIGID) for new nodes allowed to join the network (Intel TDX only).
+A node's MRCONFIGID is the SHA-384 digest of the initdata document it was launched with.
+
+**Key** Configuration identity (MRCONFIGID), represented as a lowercase hex-encoded string.
+
+**Value** The initdata document the key is the digest of, if it was recorded. It may be empty, and is not checked.
+
+``nodes.tdx.runtime_measurements``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted (MRTD, RTMR1, RTMR2) tuples for new nodes allowed to join the network (Intel TDX only).
+RTMR1 measures the guest kernel and RTMR2 its command line, so a tuple binds a launch measurement to both.
+A node whose tuple is not in this map cannot join, even if its MRTD is trusted.
+
+**Key** The tuple, represented as ``<mrtd>:<rtmr1>:<rtmr2>`` with each value in lowercase hex.
+
+**Value** Status represented as JSON.
+
+``nodes.tdx.tcb_policies``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The oldest platform state (TCB) accepted for new nodes allowed to join the network (Intel TDX only).
+If neither the node's FMSPC nor the empty key has an entry, no minimum is applied.
+
+**Key** Intel FMSPC, represented as a lowercase hex string, or the empty string for the default policy.
+
+**Value** Minimum TCB evaluation data number, accepted TCB statuses (only ``UpToDate`` if empty) and TCB channel, represented as JSON.
+
 ``nodes.node_join_policy``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

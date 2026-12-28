@@ -701,7 +701,8 @@ if(BUILD_TESTS)
     target_link_libraries(snp_attestation_test PRIVATE ccf_pal ccfcrypto)
 
     add_unit_test(
-      tdx_verdict_test ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/tdx_verdict.cpp
+      tdx_verdict_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/tdx_verdict.cpp
     )
     target_link_libraries(tdx_verdict_test PRIVATE ccf_pal)
 
