@@ -13,13 +13,15 @@ namespace ccf::pal
     SNP = 1,
     Virtual = 2,
     Unknown = 3,
+    TDX = 4,
   };
   DECLARE_JSON_ENUM(
     Platform,
     {{Platform::SGX, "SGX"},
      {Platform::SNP, "SNP"},
      {Platform::Virtual, "Virtual"},
-     {Platform::Unknown, "Unknown"}});
+     {Platform::Unknown, "Unknown"},
+     {Platform::TDX, "TDX"}});
 
   static Platform _detect_platform()
   {

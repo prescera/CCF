@@ -2328,6 +2328,32 @@
         "tcbVersions"
       ]
     },
+    "ServiceState.TdxQuoteInfo": {
+      "type": "object",
+      "description": "Attestation information for Intel TDX Trust Domains.",
+      "properties": {
+        "quote": {
+          "type": "string",
+          "format": "byte",
+          "description": "Base-64 encoded TDX quote."
+        },
+        "endorsements": {
+          "type": "string",
+          "format": "byte",
+          "description": "Base-64 encoded endorsements of the quote: a JSON object with the Intel collateral that the node sent with its quote (collateral) and the channel it came from (channel). Empty if the node sent none."
+        }
+      },
+      "required": [
+        "quote",
+        "endorsements"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/ServiceState.QuoteInfo"
+        }
+      ],
+      "x-ms-discriminator-value": "Intel_TDX_v1"
+    },
     "ServiceState.SnpQuoteInfo": {
       "type": "object",
       "description": "Attestation information for AMD SEV-SNP containers.",

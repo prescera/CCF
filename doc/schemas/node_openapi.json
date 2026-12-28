@@ -732,7 +732,8 @@
         "enum": [
           "OE_SGX_v1",
           "Insecure_Virtual",
-          "AMD_SEV_SNP_v1"
+          "AMD_SEV_SNP_v1",
+          "Intel_TDX_v1"
         ],
         "type": "string"
       },

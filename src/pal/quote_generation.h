@@ -133,6 +133,7 @@ namespace ccf::pal
         return;
       }
       case (ccf::pal::Platform::SGX):
+      case (ccf::pal::Platform::TDX):
       case (ccf::pal::Platform::Unknown):
       default:
       {

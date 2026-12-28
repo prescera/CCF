@@ -113,6 +113,7 @@ namespace ccf
         }
         break;
       }
+      case QuoteFormat::intel_tdx_v1:
       default:
       {
         throw std::logic_error(fmt::format(
@@ -249,6 +250,7 @@ namespace ccf
         return HostData::from_representation(rep);
       }
       case QuoteFormat::oe_sgx_v1:
+      case QuoteFormat::intel_tdx_v1:
       {
         return std::nullopt;
       }

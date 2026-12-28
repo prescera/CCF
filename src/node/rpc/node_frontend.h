@@ -1750,6 +1750,7 @@ namespace ccf
           break;
         }
         case QuoteFormat::oe_sgx_v1:
+        case QuoteFormat::intel_tdx_v1:
         {
           break;
         }

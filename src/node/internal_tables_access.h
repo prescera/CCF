@@ -853,6 +853,7 @@ namespace ccf
               CodeStatus::ALLOWED_TO_JOIN);
           break;
         }
+        case QuoteFormat::intel_tdx_v1:
         default:
         {
           throw std::logic_error(fmt::format(

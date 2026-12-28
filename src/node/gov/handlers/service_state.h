@@ -423,6 +423,15 @@ namespace ccf::gov::endpoints
         }
         break;
       }
+      case ccf::QuoteFormat::intel_tdx_v1:
+      {
+        quote_info["format"] = "Intel_TDX_v1";
+        quote_info["quote"] =
+          ccf::crypto::b64_from_raw(node_info.quote_info.quote);
+        quote_info["endorsements"] =
+          ccf::crypto::b64_from_raw(node_info.quote_info.endorsements);
+        break;
+      }
     }
     node.quote_info = std::move(quote_info);
 
