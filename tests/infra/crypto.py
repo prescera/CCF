@@ -293,7 +293,12 @@ def verify_signature(algorithm: dict, signature: bytes, data: bytes, key_pub_pem
             hashes.SHA256(),
         )
     elif isinstance(key_pub, ec.EllipticCurvePublicKey):
-        if algorithm["hash"] != "SHA-256":
+        ec_hashes = {
+            "SHA-256": hashes.SHA256,
+            "SHA-384": hashes.SHA384,
+            "SHA-512": hashes.SHA512,
+        }
+        if algorithm["hash"] not in ec_hashes:
             raise ValueError("Unsupported hash algorithm")
         encoding = algorithm.get("encoding", "ieee-p1363")
         if encoding == "der":
@@ -302,7 +307,7 @@ def verify_signature(algorithm: dict, signature: bytes, data: bytes, key_pub_pem
             signature = convert_ecdsa_signature_from_p1363_der(signature)
         else:
             raise ValueError(f"Unknown encoding: {encoding}")
-        key_pub.verify(signature, data, ec.ECDSA(hashes.SHA256()))
+        key_pub.verify(signature, data, ec.ECDSA(ec_hashes[algorithm["hash"]]()))
     elif isinstance(key_pub, ed25519.Ed25519PublicKey):
         return key_pub.verify(signature, data)
     else:
