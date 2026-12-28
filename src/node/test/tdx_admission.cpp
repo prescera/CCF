@@ -1219,6 +1219,111 @@ TEST_CASE_FIXTURE(Fixture, "The governance API follows its schema")
     names(schema.at("ServiceState.TdxTcbPolicy").at("properties")));
 }
 
+// A node whose configuration identity is not registered can join if a
+// transparent statement endorses it and the network's join policy accepts the
+// statement.
+namespace
+{
+  // Knows one service key, valid for every transaction.
+  struct StubIdentity : NetworkIdentitySubsystemInterface
+  {
+    std::unique_ptr<NetworkIdentity> identity;
+    crypto::ECPublicKeyPtr key;
+
+    StubIdentity(crypto::ECPublicKeyPtr key_) : key(std::move(key_)) {}
+
+    const std::unique_ptr<NetworkIdentity>& get() override
+    {
+      return identity;
+    }
+
+    FetchStatus endorsements_fetching_status() const override
+    {
+      return FetchStatus::Done;
+    }
+
+    std::optional<CoseEndorsementsChain> get_cose_endorsements_chain(
+      SeqNo) const override
+    {
+      return std::nullopt;
+    }
+
+    crypto::ECPublicKeyPtr get_trusted_identity_for(SeqNo) const override
+    {
+      return key;
+    }
+
+    TrustedKeys get_trusted_keys() const override
+    {
+      return {{1, key}};
+    }
+  };
+}
+
+TEST_CASE_FIXTURE(
+  Fixture, "A transparent statement endorses a 48-byte configuration identity")
+{
+  edit_verdict = [](nlohmann::json& v) {
+    bind_to_node_key(v);
+    bind_to_initdata(v);
+  };
+  const std::filesystem::path dir = TDX_STATEMENT_DIR;
+  const auto quote = sample_quote();
+  Registered registered(pal::tdx::verify(quote));
+  REQUIRE(registered.config_id.size() == 48);
+  registered.config_id = flipped(registered.config_id);
+  registered.node_join_policy = R"(export function apply(statements) {
+    return statements.length === 1 && statements[0].receipts.length === 1;
+  })";
+  const auto service =
+    std::make_shared<StubIdentity>(crypto::make_ec_public_key(
+      crypto::make_verifier(files::slurp(dir / "service_cert.pem"))
+        ->public_key_pem()));
+  const auto statement = files::slurp(dir / "statement.cose");
+  const auto refused = Result::FailedInvalidHostData;
+
+  CHECK(admit(quote, registered) == refused);
+  CHECK(
+    admit(quote, registered, node_key, statement, service) == Result::Verified);
+
+  SUBCASE("Its first 32 bytes are not enough")
+  {
+    const auto short_statement = files::slurp(dir / "statement_32_bytes.cose");
+    CHECK(
+      admit(quote, registered, node_key, short_statement, service) == refused);
+  }
+
+  SUBCASE("Another configuration identity")
+  {
+    edit_verdict = [](nlohmann::json& v) {
+      bind_to_node_key(v);
+      bind_to_initdata(v);
+      auto& config_id = v["claims"]["config_id"].get_ref<std::string&>();
+      config_id.back() = config_id.back() == '0' ? '1' : '0';
+    };
+    CHECK(admit(quote, registered, node_key, statement, service) == refused);
+  }
+
+  SUBCASE("A receipt from another service")
+  {
+    const auto other = std::make_shared<StubIdentity>(
+      crypto::make_ec_public_key(crypto::make_ec_key_pair()->public_key_pem()));
+    CHECK(admit(quote, registered, node_key, statement, other) == refused);
+  }
+
+  SUBCASE("The join policy refuses it")
+  {
+    registered.node_join_policy = R"(export function apply() { return "No"; })";
+    CHECK(admit(quote, registered, node_key, statement, service) == refused);
+  }
+
+  SUBCASE("No join policy")
+  {
+    registered.node_join_policy.reset();
+    CHECK(admit(quote, registered, node_key, statement, service) == refused);
+  }
+}
+
 // The endpoints that create a service and let a node join it, on a node whose
 // quote is the sample.
 namespace

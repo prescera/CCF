@@ -726,6 +726,7 @@ if(BUILD_TESTS)
       PRIVATE
         TDX_SAMPLE_DIR="${CCF_DIR}/3rdparty/test/dcap-qvl"
         GOV_SCHEMA="${CCF_DIR}/doc/schemas/gov/2024-07-01/gov.json"
+        TDX_STATEMENT_DIR="${CCF_DIR}/src/node/test/tdx_transparent_statement"
     )
     target_link_libraries(tdx_admission_test PRIVATE ccf uv)
     target_link_options(
