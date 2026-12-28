@@ -715,7 +715,10 @@ if(BUILD_TESTS)
       PRIVATE
         "LINKER:--wrap=tav_verify_quote"
         "LINKER:--wrap=tav_verify_quote_with_collateral"
+        "LINKER:--wrap=tav_generate_quote"
+        "LINKER:--wrap=tav_bundle_export_collateral"
         "LINKER:--wrap=tav_string_free"
+        "LINKER:--wrap=tav_bytes_free"
     )
 
     add_unit_test(map_test ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/map_test.cpp)

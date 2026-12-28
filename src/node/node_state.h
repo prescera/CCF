@@ -15,6 +15,7 @@
 #include "ccf/node/configuration.h"
 #include "ccf/node/start_type.h"
 #include "ccf/pal/attestation_sev_snp.h"
+#include "ccf/pal/attestation_tdx.h"
 #include "ccf/pal/platform.h"
 #include "ccf/pal/snp_ioctl.h"
 #include "ccf/pal/uvm_endorsements.h"
@@ -1431,7 +1432,11 @@ namespace ccf
       }
 
       // Verify that the security policy matches the quoted digest of the policy
-      if (!config.attestation.environment.security_policy.has_value())
+      if (quote_info.format == QuoteFormat::intel_tdx_v1)
+      {
+        verify_tdx_initdata_against_attestation();
+      }
+      else if (!config.attestation.environment.security_policy.has_value())
       {
         LOG_INFO_FMT(
           "Security policy not set, skipping check against attestation host "
@@ -1541,8 +1546,128 @@ namespace ccf
       }
     }
 
+    // Install the collateral configuration that every TDX quote this node
+    // generates or verifies is appraised against, and read the initdata
+    // document it was launched with.
+    void configure_tdx_attestation()
+    {
+      auto& attestation = config.attestation;
+      if (
+        !attestation.tdx_collateral_bundle_dir.has_value() ||
+        !attestation.tdx_collateral_syncer_pubkey.has_value())
+      {
+        // Refuse to start rather than start unverifiable. A TDX node with no
+        // collateral can produce a quote but cannot appraise one, including its
+        // own, so it would fail at launch anyway -- failing here says why.
+        throw std::logic_error(
+          "This node is running on Intel TDX, which requires "
+          "attestation.tdx_collateral_bundle_dir and "
+          "attestation.tdx_collateral_syncer_pubkey to be set");
+      }
+
+      ccf::pal::tdx::CollateralConfig collateral_config{
+        .bundle_dir = ccf::env::expand_envvars_in_path(
+          attestation.tdx_collateral_bundle_dir.value()),
+        .syncer_pubkey_hex = attestation.tdx_collateral_syncer_pubkey.value()};
+
+      if (attestation.tdx_policy_file.has_value())
+      {
+        const auto policy_file =
+          ccf::env::expand_envvars_in_path(attestation.tdx_policy_file.value());
+        collateral_config.policy_json = files::try_slurp_string(policy_file);
+        if (!collateral_config.policy_json.has_value())
+        {
+          throw std::logic_error(fmt::format(
+            "attestation.tdx_policy_file was set to {} but that file could not "
+            "be read",
+            policy_file));
+        }
+      }
+      else
+      {
+        LOG_INFO_FMT(
+          "Intel TDX: no attestation.tdx_policy_file set, using libtav's "
+          "default policy (UpToDate and SWHardeningNeeded accepted on the "
+          "`standard` TCB channel)");
+      }
+
+      if (attestation.tdx_initdata_file.has_value())
+      {
+        const auto initdata_file = ccf::env::expand_envvars_in_path(
+          attestation.tdx_initdata_file.value());
+        attestation.environment.tdx_initdata =
+          files::try_slurp_string(initdata_file);
+        if (!attestation.environment.tdx_initdata.has_value())
+        {
+          throw std::logic_error(fmt::format(
+            "attestation.tdx_initdata_file was set to {} but that file could "
+            "not be read",
+            initdata_file));
+        }
+      }
+
+      LOG_INFO_FMT(
+        "Intel TDX: collateral bundle {}", collateral_config.bundle_dir);
+
+      ccf::pal::tdx::set_collateral_config(collateral_config);
+    }
+
+    // On Intel TDX the configuration identity is MRCONFIGID, which on Kata
+    // Confidential Containers equals SHA-384 of the TD's initdata document.
+    //
+    // Note the asymmetry that makes this easy to get wrong: the Kata annotation
+    // carries base64(gzip(document)), but the measured value is the digest of
+    // the *decompressed* document. So the node is configured with the document
+    // itself and hashes it directly, rather than being handed the annotation.
+    void verify_tdx_initdata_against_attestation()
+    {
+      if (!config.attestation.environment.tdx_initdata.has_value())
+      {
+        LOG_INFO_FMT(
+          "Intel TDX: initdata not set, skipping check against attested "
+          "MRCONFIGID. The attested value is still recorded, so the consortium "
+          "governs which configuration identities may join");
+        return;
+      }
+
+      auto quoted_config_id = AttestationProvider::get_config_id(quote_info);
+      if (!quoted_config_id.has_value())
+      {
+        throw std::logic_error(
+          "Unable to find configuration identity in Intel TDX attestation");
+      }
+
+      const auto& initdata =
+        config.attestation.environment.tdx_initdata.value();
+      auto digest = ccf::crypto::make_hash_provider()->hash(
+        reinterpret_cast<const uint8_t*>(initdata.data()),
+        initdata.size(),
+        ccf::crypto::MDType::SHA384);
+
+      if (digest != quoted_config_id->data)
+      {
+        throw std::logic_error(fmt::format(
+          "SHA-384 of the configured initdata document {} does not match the "
+          "attested MRCONFIGID {}",
+          ccf::ds::to_hex(digest),
+          quoted_config_id->hex_str()));
+      }
+
+      LOG_INFO_FMT(
+        "Intel TDX: successfully verified attested initdata document, "
+        "MRCONFIGID {}",
+        quoted_config_id->hex_str());
+    }
+
     void initiate_quote_generation()
     {
+      // Collateral must be in place before the node generates or verifies its
+      // first quote.
+      if (ccf::pal::platform == ccf::pal::Platform::TDX)
+      {
+        configure_tdx_attestation();
+      }
+
       if (ccf::pal::platform == ccf::pal::Platform::SNP)
       {
         auto load_attestation_file = [](
@@ -1729,7 +1854,13 @@ namespace ccf
           return;
         }
 
-        if (quote_info.format != QuoteFormat::insecure_virtual)
+        // Everything reaching here needs no endorsement round trip before the
+        // node can launch. On Intel TDX that is because collateral is supplied
+        // locally as a signed bundle rather than fetched per node, so there is
+        // nothing to wait for.
+        if (
+          quote_info.format != QuoteFormat::insecure_virtual &&
+          quote_info.format != QuoteFormat::intel_tdx_v1)
         {
           throw std::runtime_error(fmt::format(
             "Unsupported quote format: {}",
