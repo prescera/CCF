@@ -40,6 +40,12 @@ function hexStrToBuf(hexStr) {
   return new Uint8Array(result).buffer;
 }
 
+function bufToHex(buf) {
+  return Array.from(new Uint8Array(buf), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 function checkType(value, type, field) {
   const optional = type.endsWith("?");
   if (optional) {
@@ -228,6 +234,79 @@ function checkValidTcbVersionHex(value, field) {
   if (length != tcb_version_length_bytes) {
     throw new Error(
       `${field} must convert to exactly ${tcb_version_length_bytes} bytes`,
+    );
+  }
+}
+
+// Intel TDX measurement registers are fixed-width digests, so a value that is
+// not exactly the right length is a mistake worth catching at proposal time
+// rather than at the next node join.
+function checkHexString(value, field, expectedBytes) {
+  checkType(value, "string", field);
+  if (!/^[0-9a-f]+$/.test(value)) {
+    throw new Error(`${field} must be a lowercase hex string: ${value}`);
+  }
+  if (value.length !== expectedBytes * 2) {
+    throw new Error(
+      `${field} must be exactly ${expectedBytes} bytes of hex, not ${value.length} characters`,
+    );
+  }
+}
+
+// Intel's names. A node's status is compared with them exactly.
+const tdxTcbStatuses = [
+  "UpToDate",
+  "SWHardeningNeeded",
+  "ConfigurationNeeded",
+  "ConfigurationAndSWHardeningNeeded",
+  "OutOfDate",
+  "OutOfDateConfigurationNeeded",
+  "Revoked",
+];
+
+// The fields are those that nodes read (TdxTcbPolicy in
+// include/ccf/service/tables/tdx_tcb_policy.h). A misspelt field, or a missing
+// minimum, would be read as its default and leave the platform without a floor.
+// The optional fields may be left out, but not null: nodes cannot read a null.
+function checkTdxTcbPolicy(policy, field) {
+  if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
+    throw new Error(`${field} must be an object`);
+  }
+  const fields = [
+    "minimum_tcb_evaluation_data_number",
+    "accepted_tcb_statuses",
+    "tcb_channel",
+  ];
+  for (const [name, value] of Object.entries(policy)) {
+    checkEnum(name, fields, `${field} field ${name}`);
+    if (value === null) {
+      throw new Error(`${field}.${name} must not be null`);
+    }
+  }
+
+  const minimum = policy.minimum_tcb_evaluation_data_number;
+  checkType(minimum, "integer", `${field}.minimum_tcb_evaluation_data_number`);
+  // Nodes hold it in 32 bits
+  checkBounds(
+    minimum,
+    0,
+    0xffffffff,
+    `${field}.minimum_tcb_evaluation_data_number`,
+  );
+
+  const statuses = policy.accepted_tcb_statuses ?? [];
+  checkType(statuses, "array", `${field}.accepted_tcb_statuses`);
+  for (const [i, status] of statuses.entries()) {
+    checkEnum(status, tdxTcbStatuses, `${field}.accepted_tcb_statuses[${i}]`);
+  }
+
+  // Informational: the node declares its channel, and Intel's signed
+  // collateral does not confirm it.
+  if (policy.tcb_channel !== undefined) {
+    checkEnum(
+      policy.tcb_channel,
+      ["standard", "early"],
+      `${field}.tcb_channel`,
     );
   }
 }
@@ -1384,6 +1463,177 @@ const actions = new Map([
 
         // Adding a new allowed host data changes the semantics of any other open proposals, so invalidate them to avoid confusion or malicious vote modification
         invalidateOtherOpenProposals(proposalId);
+      },
+    ),
+  ],
+  [
+    "add_tdx_measurement",
+    new Action(
+      function (args) {
+        checkType(args.measurement, "string", "measurement");
+        checkHexString(args.measurement, "measurement", 48);
+      },
+      function (args, proposalId) {
+        const measurement = ccf.strToBuf(args.measurement);
+        const ALLOWED = ccf.jsonCompatibleToBuf("AllowedToJoin");
+        ccf.kv["public:ccf.gov.nodes.tdx.measurements"].set(
+          measurement,
+          ALLOWED,
+        );
+
+        // Adding a new allowed measurement changes the semantics of any other open proposals, so invalidate them to avoid confusion or malicious vote modification
+        invalidateOtherOpenProposals(proposalId);
+      },
+    ),
+  ],
+  [
+    "add_tdx_runtime_measurements",
+    new Action(
+      function (args) {
+        // A node joins only with an (MRTD, RTMR0, RTMR1, RTMR2) tuple registered
+        // here: RTMR0 measures what the host gives the guest before it boots,
+        // including ACPI tables, whose code the guest's kernel runs. RTMR1
+        // measures the guest kernel, RTMR2 its command line (and through it the
+        // guest image's dm-verity root hash, and any debug switch).
+        checkType(args.measurement, "string", "measurement");
+        checkHexString(args.measurement, "measurement", 48);
+        checkType(args.rtmr0, "string", "rtmr0");
+        checkHexString(args.rtmr0, "rtmr0", 48);
+        checkType(args.rtmr1, "string", "rtmr1");
+        checkHexString(args.rtmr1, "rtmr1", 48);
+        checkType(args.rtmr2, "string", "rtmr2");
+        checkHexString(args.rtmr2, "rtmr2", 48);
+      },
+      function (args, proposalId) {
+        // Validation admits lowercase hex only, the form nodes look up.
+        const key = [args.measurement, args.rtmr0, args.rtmr1, args.rtmr2].join(
+          ":",
+        );
+        ccf.kv["public:ccf.gov.nodes.tdx.runtime_measurements"].set(
+          ccf.strToBuf(key),
+          ccf.jsonCompatibleToBuf("AllowedToJoin"),
+        );
+
+        // Adding a new allowed tuple changes the semantics of any other open proposals, so invalidate them to avoid confusion or malicious vote modification
+        invalidateOtherOpenProposals(proposalId);
+      },
+    ),
+  ],
+  [
+    "add_tdx_config_id",
+    new Action(
+      function (args) {
+        checkType(args.initdata, "string", "initdata");
+        checkType(args.config_id, "string", "config_id");
+        checkHexString(args.config_id, "config_id", 48);
+
+        // MRCONFIGID is SHA-384 of the initdata document, so when the document
+        // is supplied it must actually hash to the claimed value. Note the
+        // asymmetry with the Kata annotation, which carries a gzipped, base64
+        // form: this is the document itself.
+        //
+        // Compared as lowercase hex, the form config_id is given in.
+        if (args.initdata != "") {
+          const digest = ccf.crypto.digest(
+            "SHA-384",
+            ccf.strToBuf(args.initdata),
+          );
+          if (bufToHex(digest) !== args.config_id) {
+            throw new Error(
+              `The hash of the initdata document does not match config id ${args.config_id}`,
+            );
+          }
+        }
+      },
+      function (args, proposalId) {
+        ccf.kv["public:ccf.gov.nodes.tdx.config_id"].set(
+          ccf.strToBuf(args.config_id),
+          ccf.jsonCompatibleToBuf(args.initdata),
+        );
+
+        // Adding a new allowed config id changes the semantics of any other open proposals, so invalidate them to avoid confusion or malicious vote modification
+        invalidateOtherOpenProposals(proposalId);
+      },
+    ),
+  ],
+  [
+    "set_tdx_tcb_policy",
+    new Action(
+      function (args) {
+        // Empty fmspc is the default policy, applied to any platform model
+        // without an entry of its own. A TDX node with neither cannot join.
+        checkType(args.fmspc, "string", "fmspc");
+        if (args.fmspc != "") {
+          checkHexString(args.fmspc, "fmspc", 6);
+        }
+
+        checkTdxTcbPolicy(args.policy, "policy");
+      },
+      function (args, proposalId) {
+        ccf.kv["public:ccf.gov.nodes.tdx.tcb_policies"].set(
+          ccf.strToBuf(args.fmspc),
+          ccf.jsonCompatibleToBuf(args.policy),
+        );
+
+        invalidateOtherOpenProposals(proposalId);
+      },
+    ),
+  ],
+  [
+    "remove_tdx_config_id",
+    new Action(
+      function (args) {
+        checkType(args.config_id, "string", "config_id");
+      },
+      function (args) {
+        ccf.kv["public:ccf.gov.nodes.tdx.config_id"].delete(
+          ccf.strToBuf(args.config_id),
+        );
+      },
+    ),
+  ],
+  [
+    "remove_tdx_measurement",
+    new Action(
+      function (args) {
+        checkType(args.measurement, "string", "measurement");
+      },
+      function (args) {
+        ccf.kv["public:ccf.gov.nodes.tdx.measurements"].delete(
+          ccf.strToBuf(args.measurement),
+        );
+      },
+    ),
+  ],
+  [
+    "remove_tdx_runtime_measurements",
+    new Action(
+      function (args) {
+        checkHexString(args.measurement, "measurement", 48);
+        checkHexString(args.rtmr0, "rtmr0", 48);
+        checkHexString(args.rtmr1, "rtmr1", 48);
+        checkHexString(args.rtmr2, "rtmr2", 48);
+      },
+      function (args) {
+        const key = [args.measurement, args.rtmr0, args.rtmr1, args.rtmr2].join(
+          ":",
+        );
+        ccf.kv["public:ccf.gov.nodes.tdx.runtime_measurements"].delete(
+          ccf.strToBuf(key),
+        );
+      },
+    ),
+  ],
+  [
+    "remove_tdx_tcb_policy",
+    new Action(
+      function (args) {
+        checkType(args.fmspc, "string", "fmspc");
+      },
+      function (args) {
+        ccf.kv["public:ccf.gov.nodes.tdx.tcb_policies"].delete(
+          ccf.strToBuf(args.fmspc),
+        );
       },
     ),
   ],

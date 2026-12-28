@@ -247,7 +247,7 @@ On Kata Confidential Containers, a node's MRCONFIGID is the SHA-384 digest of th
 
 **Key** Configuration identity (MRCONFIGID), represented as a lowercase hex-encoded string.
 
-**Value** The initdata document that has this digest, or an empty string if it was not recorded. Nodes do not use this value when they admit a node.
+**Value** The initdata document that has this digest, or an empty string if it was not recorded. Nodes do not use this value when they admit a node. The ``add_tdx_config_id`` action of the sample constitution refuses a document that does not match the key.
 
 ``nodes.tdx.runtime_measurements``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
