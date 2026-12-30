@@ -17,15 +17,19 @@
 #include "ccf/service/tables/tcb_verification.h"
 #include "ccf/service/tables/tdx_config_id.h"
 #include "ccf/service/tables/tdx_measurements.h"
+#include "ccf/service/tables/tdx_runtime_measurements.h"
 #include "ccf/service/tables/tdx_tcb_policy.h"
 #include "ccf/service/tables/uvm_endorsements.h"
 #include "ccf/service/tables/virtual_measurements.h"
+#include "crypto/cbor_helpers.h"
 #include "crypto/cose_utils.h"
 #include "ds/internal_logger.h"
 #include "node/js_policy.h"
-#include "node/uvm_endorsements.h"
+#include "pal/uvm_endorsements.h"
 
 #include <algorithm>
+#include <cstring>
+#include <tav/cbor.hpp>
 
 namespace ccf
 {
@@ -135,6 +139,46 @@ namespace ccf
     return QuoteVerificationResult::Verified;
   }
 
+  // A TDX node must present an (MRTD, RTMR0, RTMR1, RTMR2) tuple governance
+  // registered: MRTD alone covers only the firmware. The ACPI tables that the
+  // host gives the guest are in RTMR0, and the kernel and its command line
+  // (debug switches included) in RTMR1 and RTMR2. See
+  // tdx_runtime_measurements.h.
+  QuoteVerificationResult verify_tdx_runtime_measurements_against_store(
+    ccf::kv::ReadOnlyTx& tx, const QuoteInfo& quote_info)
+  {
+    pal::tdx::Verdict verdict;
+    try
+    {
+      verdict = pal::tdx::verify(quote_info);
+    }
+    catch (const std::exception& e)
+    {
+      LOG_FAIL_FMT("Intel TDX: {}", e.what());
+      return QuoteVerificationResult::Failed;
+    }
+    const auto key = tdx_runtime_measurements_key(verdict);
+    if (!key.has_value())
+    {
+      LOG_FAIL_FMT("Intel TDX: the quote does not carry all four RTMRs");
+      return QuoteVerificationResult::Failed;
+    }
+    if (!is_tdx_runtime_measurement_allowed(tx, key.value()))
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: (MRTD, RTMR0, RTMR1, RTMR2) {} is not registered to join "
+        "this service{}",
+        key.value(),
+        is_tdx_runtime_measurement_allowed_with_other_rtmr0(tx, key.value()) ?
+          ". Only RTMR0 differs from a registered tuple: the host has given "
+          "the guest something else, such as another memory size, number of "
+          "vCPUs or ACPI table" :
+          "");
+      return QuoteVerificationResult::FailedMeasurementNotFound;
+    }
+    return QuoteVerificationResult::Verified;
+  }
+
   QuoteVerificationResult verify_quoted_node_public_key(
     const std::vector<uint8_t>& expected_node_public_key,
     const ccf::crypto::Sha256Hash& quoted_hash)
@@ -165,8 +209,8 @@ namespace ccf
     return measurement;
   }
 
-  std::optional<pal::snp::Attestation> AttestationProvider::get_snp_attestation(
-    const QuoteInfo& quote_info)
+  std::optional<pal::snp::AttestationReport> AttestationProvider::
+    get_snp_attestation_report(const QuoteInfo& quote_info)
   {
     if (quote_info.format != QuoteFormat::amd_sev_snp_v1)
     {
@@ -176,10 +220,7 @@ namespace ccf
     {
       pal::PlatformAttestationMeasurement d = {};
       pal::PlatformAttestationReportData r = {};
-      pal::verify_quote(quote_info, d, r);
-      auto attestation = *reinterpret_cast<const pal::snp::Attestation*>(
-        quote_info.quote.data());
-      return attestation;
+      return pal::verify_snp_attestation_report_and_get(quote_info, d, r);
     }
     catch (const std::exception& e)
     {
@@ -187,6 +228,35 @@ namespace ccf
       return std::nullopt;
     }
   }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
+  std::optional<pal::snp::Attestation> AttestationProvider::get_snp_attestation(
+    const QuoteInfo& quote_info)
+  {
+    auto report = get_snp_attestation_report(quote_info);
+    if (!report.has_value())
+    {
+      return std::nullopt;
+    }
+
+    if (quote_info.quote.size() != sizeof(pal::snp::Attestation))
+    {
+      LOG_FAIL_FMT(
+        "Verified SNP report has unexpected size {} (expected {})",
+        quote_info.quote.size(),
+        sizeof(pal::snp::Attestation));
+      return std::nullopt;
+    }
+
+    pal::snp::Attestation legacy_report = {};
+    std::memcpy(
+      &legacy_report, quote_info.quote.data(), sizeof(pal::snp::Attestation));
+    return legacy_report;
+  }
+
+#pragma GCC diagnostic pop
 
   // The platform-neutral configuration identity: what the workload was launched
   // *with*, as opposed to the launch measurement, which is what was launched.
@@ -224,12 +294,13 @@ namespace ccf
         pal::PlatformAttestationReportData r = {};
         try
         {
-          pal::verify_quote(quote_info, d, r);
-          auto quote = *reinterpret_cast<const pal::snp::Attestation*>(
-            quote_info.quote.data());
+          const auto report =
+            pal::verify_snp_attestation_report_and_get(quote_info, d, r);
+          const uint8_t* data = nullptr;
+          size_t size = 0;
+          tav_snp_attestation_report_host_data(report.get(), &data, &size);
           pal::PlatformAttestationMeasurement config_id{};
-          config_id.data.assign(
-            std::begin(quote.host_data), std::end(quote.host_data));
+          config_id.data.assign(data, data + size);
           return config_id;
         }
         catch (const std::exception& e)
@@ -262,7 +333,7 @@ namespace ccf
     return std::nullopt;
   }
 
-  // The 32-bit-wide view of the configuration identity, for the platforms whose
+  // The 32-byte view of the configuration identity, for the platforms whose
   // claim really is a SHA-256: SEV-SNP HOST_DATA and the virtual equivalent.
   // Intel TDX has no representation here -- MRCONFIGID does not fit -- so
   // callers that must work across platforms should use get_config_id().
@@ -322,17 +393,27 @@ namespace ccf
 
     bool accepted_policy = false;
 
-    if (quote_info.format == QuoteFormat::insecure_virtual)
+    if (
+      quote_info.format == QuoteFormat::insecure_virtual ||
+      quote_info.format == QuoteFormat::amd_sev_snp_v1)
     {
-      auto* accepted_policies_table =
-        tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA);
-      accepted_policy =
-        accepted_policies_table->contains(HostData(config_id->data));
-    }
-    else if (quote_info.format == QuoteFormat::amd_sev_snp_v1)
-    {
-      auto* accepted_policies_table = tx.ro<SnpHostDataMap>(Tables::HOST_DATA);
-      accepted_policy = accepted_policies_table->has(HostData(config_id->data));
+      // The attested value itself. HostData is a Sha256Hash, whose vector
+      // constructor would hash the claim rather than hold it.
+      const auto host_data = AttestationProvider::get_host_data(quote_info);
+      if (!host_data.has_value())
+      {
+        return QuoteVerificationResult::FailedHostDataDigestNotFound;
+      }
+      if (quote_info.format == QuoteFormat::insecure_virtual)
+      {
+        accepted_policy = tx.ro<VirtualHostDataMap>(Tables::VIRTUAL_HOST_DATA)
+                            ->contains(host_data.value());
+      }
+      else
+      {
+        accepted_policy =
+          tx.ro<SnpHostDataMap>(Tables::HOST_DATA)->has(host_data.value());
+      }
     }
     else if (quote_info.format == QuoteFormat::intel_tdx_v1)
     {
@@ -352,7 +433,7 @@ namespace ccf
 
   // Whether a joining TDX node's platform is current enough for the consortium.
   //
-  // Distinct from the appraisal libcnap already performed, which answers "is
+  // Distinct from the appraisal libtav already performed, which answers "is
   // this platform current according to Intel, under the policy *this node* was
   // configured with". This answers "is that good enough for this service",
   // using a floor the consortium set, so a node cannot admit itself by
@@ -375,19 +456,33 @@ namespace ccf
     auto* policies = tx.ro<TdxTcbPolicyMap>(Tables::TDX_TCB_POLICIES);
 
     // An entry for this platform model, else the default entry under the empty
-    // key. If the consortium has set neither, there is no floor to meet.
-    auto policy = policies->get(verdict.fmspc);
-    if (!policy.has_value())
+    // key. If the consortium has set neither, no TDX node can join: admitting
+    // one would leave the choice of collateral to the node.
+    std::optional<TdxTcbPolicy> policy = std::nullopt;
+    try
     {
-      policy = policies->get("");
+      policy = policies->get(verdict.fmspc);
+      if (!policy.has_value())
+      {
+        policy = policies->get("");
+      }
+    }
+    catch (const std::exception& e)
+    {
+      LOG_FAIL_FMT(
+        "Intel TDX: the TCB policy for FMSPC {} cannot be read, so this node "
+        "is refused: {}",
+        verdict.fmspc,
+        e.what());
+      return QuoteVerificationResult::Failed;
     }
     if (!policy.has_value())
     {
-      LOG_INFO_FMT(
-        "Intel TDX: no TCB policy set for FMSPC {} and no default, so no "
-        "consortium floor is applied to this node",
+      LOG_FAIL_FMT(
+        "Intel TDX: no TCB policy is registered for FMSPC {} and there is no "
+        "default, so this node is refused",
         verdict.fmspc);
-      return QuoteVerificationResult::Verified;
+      return QuoteVerificationResult::FailedNoTcbPolicy;
     }
 
     if (
@@ -402,6 +497,9 @@ namespace ccf
       return QuoteVerificationResult::FailedInvalidTcbVersion;
     }
 
+    // The node declares the channel itself and the signed collateral does not
+    // name it, so this catches a misconfigured node, not a dishonest one. The
+    // number checked above is signed.
     if (
       !policy->tcb_channel.empty() &&
       verdict.tcb_channel != policy->tcb_channel)
@@ -447,9 +545,8 @@ namespace ccf
 
     pal::PlatformAttestationMeasurement d = {};
     pal::PlatformAttestationReportData r = {};
-    pal::verify_quote(quote_info, d, r);
     auto attestation =
-      *reinterpret_cast<const pal::snp::Attestation*>(quote_info.quote.data());
+      pal::verify_snp_attestation_report_and_get(quote_info, d, r);
 
     std::optional<pal::snp::TcbVersionPolicy> min_tcb_opt = std::nullopt;
     auto* h = tx.ro<SnpTcbVersionMap>(Tables::SNP_TCB_VERSIONS);
@@ -458,9 +555,12 @@ namespace ccf
         const std::string& cpuid_hex, const pal::snp::TcbVersionPolicy& v) {
         auto cpuid = pal::snp::cpuid_from_hex(cpuid_hex);
         if (
-          cpuid.get_family_id() == attestation.cpuid_fam_id &&
-          cpuid.get_model_id() == attestation.cpuid_mod_id &&
-          cpuid.stepping == attestation.cpuid_step)
+          cpuid.get_family_id() ==
+            tav_snp_attestation_report_cpuid_fam_id(attestation.get()) &&
+          cpuid.get_model_id() ==
+            tav_snp_attestation_report_cpuid_mod_id(attestation.get()) &&
+          cpuid.stepping ==
+            tav_snp_attestation_report_cpuid_step(attestation.get()))
         {
           min_tcb_opt = v;
           return false;
@@ -475,9 +575,13 @@ namespace ccf
     // CPUID of the attested cpu must now be equal to the min_tcb_opt's cpuid
 
     auto product_family = pal::snp::get_sev_snp_product(
-      attestation.cpuid_fam_id, attestation.cpuid_mod_id);
+      tav_snp_attestation_report_cpuid_fam_id(attestation.get()),
+      tav_snp_attestation_report_cpuid_mod_id(attestation.get()));
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    tav_snp_attestation_report_reported_tcb(attestation.get(), &data, &size);
     auto attestation_tcb_policy =
-      attestation.reported_tcb.to_policy(product_family);
+      pal::snp::TcbVersionRaw({data, size}).to_policy(product_family);
 
     if (pal::snp::TcbVersionPolicy::is_valid(
           min_tcb_opt.value(), attestation_tcb_policy))
@@ -517,14 +621,14 @@ namespace ccf
     // Verify the COSE_Sign1 signature and that the payload matches the
     // expected host_data.  Returns the decoded protected header on success.
     cose::Sign1ProtectedHeader verify_ts_signature_and_payload(
-      const ccf::cbor::Value& cose_array,
+      const tav::cbor::Value& cose_array,
       const pal::PlatformAttestationMeasurement& config_id)
     {
-      const auto& phdr_raw = ccf::cbor::rethrow_with_msg(
-        [&]() -> const ccf::cbor::Value& { return cose_array->array_at(0); },
+      const auto& phdr_raw = tav::cbor::rethrow_with_msg(
+        [&]() { return cose_array.array_at(0); },
         "COSE_Sign1 protected header");
-      auto phdr_cbor = ccf::cbor::rethrow_with_msg(
-        [&]() { return ccf::cbor::parse(phdr_raw->as_bytes()); },
+      auto phdr_cbor = tav::cbor::rethrow_with_msg(
+        [&]() { return tav::cbor::nondet_parse(phdr_raw.as_bytes()); },
         "Parse protected header");
 
       auto h = cose::decode_sign1_protected_header(phdr_cbor);
@@ -545,15 +649,15 @@ namespace ccf
       auto pubk = resolve_pubkey_from_x5chain_and_issuer(h.x5chain, h.cwt.iss);
       auto verifier = ccf::crypto::make_cose_verifier_from_key(pubk);
 
-      auto payload = ccf::cbor::rethrow_with_msg(
-        [&]() { return cose_array->array_at(2)->as_bytes(); },
+      auto payload = tav::cbor::rethrow_with_msg(
+        [&]() { return cose_array.array_at(2).as_bytes(); },
         "COSE_Sign1 payload");
-      auto sig_bytes = ccf::cbor::rethrow_with_msg(
-        [&]() { return cose_array->array_at(3)->as_bytes(); },
+      auto sig_bytes = tav::cbor::rethrow_with_msg(
+        [&]() { return cose_array.array_at(3).as_bytes(); },
         "COSE_Sign1 signature");
 
       if (!verifier->verify_decomposed(
-            phdr_raw->as_bytes(), payload, sig_bytes, h.alg))
+            phdr_raw.as_bytes(), payload, sig_bytes, h.alg))
       {
         throw std::logic_error(
           "Transparent statement signature verification failed");
@@ -581,22 +685,22 @@ namespace ccf
     // Returns the collected policy inputs for each receipt.
     std::vector<ccf::policy::ReceiptPolicyInput> verify_ts_receipts(
       const std::vector<uint8_t>& ts_raw,
-      const ccf::cbor::Value& cose_array,
+      const tav::cbor::Value& cose_array,
       std::shared_ptr<NetworkIdentitySubsystemInterface>
         network_identity_subsystem)
     {
-      const auto& uhdr = ccf::cbor::rethrow_with_msg(
-        [&]() -> const ccf::cbor::Value& { return cose_array->array_at(1); },
+      const auto& uhdr = tav::cbor::rethrow_with_msg(
+        [&]() { return cose_array.array_at(1); },
         "Parse transparent statement unprotected header");
 
-      const auto& receipts_array = ccf::cbor::rethrow_with_msg(
-        [&]() -> const ccf::cbor::Value& {
-          return uhdr->map_at(
-            ccf::cbor::make_signed(ccf::cose::header::iana::VDP));
+      const auto& receipts_array = tav::cbor::rethrow_with_msg(
+        [&]() {
+          return uhdr.map_at(
+            tav::cbor::make_signed(ccf::cose::header::iana::VDP));
         },
         "Parse receipts array from unprotected header");
 
-      const auto num_receipts = receipts_array->size();
+      const auto num_receipts = receipts_array.size();
       if (num_receipts == 0)
       {
         throw std::logic_error("No receipts in transparent statement");
@@ -617,30 +721,28 @@ namespace ccf
 
       for (size_t i = 0; i < num_receipts; ++i)
       {
-        const auto& receipt_bytes = ccf::cbor::rethrow_with_msg(
-          [&]() { return receipts_array->array_at(i)->as_bytes(); },
+        const auto& receipt_bytes = tav::cbor::rethrow_with_msg(
+          [&]() { return receipts_array.array_at(i).as_bytes(); },
           fmt::format("Extract receipt {} from array", i));
 
         std::vector<uint8_t> receipt_raw(
           receipt_bytes.begin(), receipt_bytes.end());
 
-        auto receipt_cbor = ccf::cbor::rethrow_with_msg(
-          [&]() { return ccf::cbor::parse(receipt_raw); },
+        auto receipt_cbor = tav::cbor::rethrow_with_msg(
+          [&]() { return tav::cbor::nondet_parse(receipt_raw); },
           fmt::format("Parse receipt {} COSE envelope", i));
 
-        const auto& receipt_envelope = ccf::cbor::rethrow_with_msg(
-          [&]() -> const ccf::cbor::Value& {
-            return receipt_cbor->tag_at(ccf::cbor::tag::COSE_SIGN_1);
-          },
+        const auto& receipt_envelope = tav::cbor::rethrow_with_msg(
+          [&]() { return receipt_cbor.tag_at(ccf::cbor::tag::COSE_SIGN_1); },
           fmt::format("Parse receipt {} COSE_Sign1 tag", i));
 
-        auto receipt_phdr_raw = ccf::cbor::rethrow_with_msg(
-          [&]() -> const ccf::cbor::Value& {
-            return receipt_envelope->array_at(0);
-          },
+        auto receipt_phdr_raw = tav::cbor::rethrow_with_msg(
+          [&]() { return receipt_envelope.array_at(0); },
           fmt::format("Parse receipt {} protected header bytes", i));
-        auto receipt_phdr_cbor = ccf::cbor::rethrow_with_msg(
-          [&]() { return ccf::cbor::parse(receipt_phdr_raw->as_bytes()); },
+        auto receipt_phdr_cbor = tav::cbor::rethrow_with_msg(
+          [&]() {
+            return tav::cbor::nondet_parse(receipt_phdr_raw.as_bytes());
+          },
           fmt::format("Decode receipt {} protected header", i));
         auto decoded_receipt_phdr =
           cose::decode_ccf_receipt_phdr(receipt_phdr_cbor);
@@ -737,14 +839,12 @@ namespace ccf
   {
     try
     {
-      auto parsed = ccf::cbor::rethrow_with_msg(
-        [&]() { return ccf::cbor::parse(ts_raw); },
+      auto parsed = tav::cbor::rethrow_with_msg(
+        [&]() { return tav::cbor::nondet_parse(ts_raw); },
         "Transparent statement COSE envelope");
 
-      const auto& cose_array = ccf::cbor::rethrow_with_msg(
-        [&]() -> const ccf::cbor::Value& {
-          return parsed->tag_at(ccf::cbor::tag::COSE_SIGN_1);
-        },
+      const auto& cose_array = tav::cbor::rethrow_with_msg(
+        [&]() { return parsed.tag_at(ccf::cbor::tag::COSE_SIGN_1); },
         "COSE_Sign1 tag");
 
       auto phdr = verify_ts_signature_and_payload(cose_array, config_id);
@@ -816,6 +916,15 @@ namespace ccf
     if (rc != QuoteVerificationResult::Verified)
     {
       return rc;
+    }
+
+    if (quote_info.format == QuoteFormat::intel_tdx_v1)
+    {
+      rc = verify_tdx_runtime_measurements_against_store(tx, quote_info);
+      if (rc != QuoteVerificationResult::Verified)
+      {
+        return rc;
+      }
     }
 
     rc = verify_tcb_version_against_store(tx, quote_info);

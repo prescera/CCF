@@ -3,14 +3,17 @@
 #pragma once
 
 #include "ccf/base_endpoint_registry.h"
+#include "ccf/crypto/cose.h"
 #include "ccf/ds/json.h"
 #include "ccf/js/common_context.h"
+#include "ccf/js/extensions/ccf/gov.h"
 #include "ccf/js/extensions/ccf/gov_effects.h"
 #include "js/checks.h"
-#include "js/extensions/ccf/network.h"
-#include "js/extensions/ccf/node.h"
 #include "node/gov/api_version.h"
+#include "node/gov/extensions/network.h"
+#include "node/gov/extensions/node.h"
 #include "node/gov/handlers/helpers.h"
+#include "node/gov/proposal_replay.h"
 
 namespace ccf::gov::endpoints
 {
@@ -27,6 +30,7 @@ namespace ccf::gov::endpoints
       std::optional<ccf::jsgov::VoteFailures> vote_failures = std::nullopt;
       std::optional<ccf::jsgov::Failure> failure = std::nullopt;
     };
+
     DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(Proposal);
     DECLARE_JSON_REQUIRED_FIELDS_WITH_RENAMES(
       Proposal,
@@ -53,96 +57,13 @@ namespace ccf::gov::endpoints
     {
       std::vector<Proposal> value;
     };
+
     DECLARE_JSON_TYPE(ProposalList);
     DECLARE_JSON_REQUIRED_FIELDS(ProposalList, value);
   }
 
   namespace detail
   {
-    struct ProposalSubmissionResult
-    {
-      enum class Status : uint8_t
-      {
-        Acceptable,
-        DuplicateInWindow,
-        TooOld
-      } status;
-
-      // May be empty, a colliding proposal ID, or a min_created_at value,
-      // depending on status
-      std::string info;
-    };
-
-    inline ProposalSubmissionResult validate_proposal_submission_time(
-      ccf::kv::Tx& tx,
-      const std::string& created_at,
-      const std::vector<uint8_t>& request_digest,
-      const ccf::ProposalId& proposal_id)
-    {
-      auto* cose_recent_proposals =
-        tx.rw<ccf::COSERecentProposals>(ccf::Tables::COSE_RECENT_PROPOSALS);
-      auto key = fmt::format("{}:{}", created_at, ds::to_hex(request_digest));
-
-      if (cose_recent_proposals->has(key))
-      {
-        auto colliding_proposal_id = cose_recent_proposals->get(key);
-        if (colliding_proposal_id.has_value())
-        {
-          return {
-            ProposalSubmissionResult::Status::DuplicateInWindow,
-            *colliding_proposal_id};
-        }
-        throw std::logic_error(fmt::format(
-          "Failed to get value for existing key in {}",
-          ccf::Tables::COSE_RECENT_PROPOSALS));
-      }
-
-      std::vector<std::string> replay_keys;
-      cose_recent_proposals->foreach_key(
-        [&replay_keys](const std::string& replay_key) {
-          replay_keys.push_back(replay_key);
-          return true;
-        });
-
-      std::sort(replay_keys.begin(), replay_keys.end());
-
-      // New proposal must be more recent than median proposal kept
-      if (!replay_keys.empty())
-      {
-        const auto [min_created_at, _] =
-          ccf::nonstd::split_1(replay_keys[replay_keys.size() / 2], ":");
-        auto [key_ts, __] = ccf::nonstd::split_1(key, ":");
-        if (key_ts < min_created_at)
-        {
-          return {
-            ProposalSubmissionResult::Status::TooOld,
-            std::string(min_created_at)};
-        }
-      }
-
-      size_t window_size = ccf::default_recent_cose_proposals_window_size;
-      auto* config_handle =
-        tx.ro<ccf::Configuration>(ccf::Tables::CONFIGURATION);
-      auto config = config_handle->get();
-      if (
-        config.has_value() &&
-        config->recent_cose_proposals_window_size.has_value())
-      {
-        window_size = config->recent_cose_proposals_window_size.value();
-      }
-      cose_recent_proposals->put(key, proposal_id);
-      // Only keep the most recent window_size proposals, to avoid
-      // unbounded memory usage
-      if (replay_keys.size() >= (window_size - 1) /* We just added one */)
-      {
-        for (size_t i = 0; i < (replay_keys.size() - (window_size - 1)); i++)
-        {
-          cose_recent_proposals->remove(replay_keys[i]);
-        }
-      }
-      return {ProposalSubmissionResult::Status::Acceptable, {} /* reason */};
-    }
-
     inline void record_cose_governance_history(
       ccf::kv::Tx& tx,
       const MemberId& caller_id,
@@ -205,24 +126,41 @@ namespace ccf::gov::endpoints
       {
         js::CommonContextWithLocalTx js_context(js::TxAccess::GOV_RO, &tx);
 
-        auto ballot_func = js_context.get_exported_function(
-          mb,
-          "vote",
-          fmt::format(
-            "{}[{}].ballots[{}]",
-            ccf::jsgov::Tables::PROPOSALS_INFO,
-            proposal_id,
-            mid));
+        // Establish the runtime execution limits (heap, stack, time) and the
+        // interrupt handler around both module-scope evaluation and the call
+        // to vote(), so a ballot cannot stall the primary at module scope.
+        const ccf::js::core::RuntimeLimitsScope limits(
+          js_context,
+          tx.ro<ccf::JSEngine>(ccf::Tables::JSENGINE)->get(),
+          js::core::RuntimeLimitsPolicy::NO_LOWER_THAN_DEFAULTS);
+        JS_UpdateStackTop(js_context.runtime());
+
+        js::core::JSWrappedValue ballot_func;
+        try
+        {
+          ballot_func = js_context.get_exported_function(
+            mb,
+            "vote",
+            fmt::format(
+              "{}[{}].ballots[{}]",
+              ccf::jsgov::Tables::PROPOSALS_INFO,
+              proposal_id,
+              mid));
+        }
+        catch (const std::exception& exc)
+        {
+          std::string reason = js_context.interrupt_data.request_timed_out ?
+            "Operation took too long to complete." :
+            exc.what();
+          vote_failures[mid] = ccf::jsgov::Failure{reason, std::nullopt};
+          continue;
+        }
 
         std::vector<js::core::JSWrappedValue> argv = {
           js_context.new_string(proposal),
           js_context.new_string(proposal_info.proposer_id.value())};
 
-        auto val = js_context.call_with_rt_options(
-          ballot_func,
-          argv,
-          tx.ro<ccf::JSEngine>(ccf::Tables::JSENGINE)->get(),
-          js::core::RuntimeLimitsPolicy::NO_LOWER_THAN_DEFAULTS);
+        auto val = js_context.inner_call(ballot_func, argv);
 
         if (!val.is_exception())
         {
@@ -247,10 +185,33 @@ namespace ccf::gov::endpoints
         {
           js::CommonContextWithLocalTx js_context(js::TxAccess::GOV_RO, &tx);
 
-          auto resolve_func = js_context.get_exported_function(
-            constitution,
-            "resolve",
-            fmt::format("{}[0]", ccf::Tables::CONSTITUTION));
+          const ccf::js::core::RuntimeLimitsScope limits(
+            js_context,
+            tx.ro<ccf::JSEngine>(ccf::Tables::JSENGINE)->get(),
+            js::core::RuntimeLimitsPolicy::NO_LOWER_THAN_DEFAULTS);
+          JS_UpdateStackTop(js_context.runtime());
+
+          js::core::JSWrappedValue resolve_func;
+          try
+          {
+            resolve_func = js_context.get_exported_function(
+              constitution,
+              "resolve",
+              fmt::format("{}[0]", ccf::Tables::CONSTITUTION));
+          }
+          catch (const std::exception& exc)
+          {
+            proposal_info.state = ProposalState::FAILED;
+            std::string reason = js_context.interrupt_data.request_timed_out ?
+              "Operation took too long to complete." :
+              exc.what();
+            proposal_info.failure = ccf::jsgov::Failure{
+              fmt::format("Failed to resolve(): {}", reason), std::nullopt};
+            proposal_info.final_votes = votes;
+            proposal_info.vote_failures = vote_failures;
+            proposal_info_handle->put(proposal_id, proposal_info);
+            return;
+          }
 
           std::vector<js::core::JSWrappedValue> argv;
           argv.push_back(js_context.new_string(proposal));
@@ -278,11 +239,7 @@ namespace ccf::gov::endpoints
           // example to examine/distinguish themselves other pending proposals.
           argv.push_back(js_context.new_string(proposal_id));
 
-          auto val = js_context.call_with_rt_options(
-            resolve_func,
-            argv,
-            tx.ro<ccf::JSEngine>(ccf::Tables::JSENGINE)->get(),
-            js::core::RuntimeLimitsPolicy::NO_LOWER_THAN_DEFAULTS);
+          auto val = js_context.inner_call(resolve_func, argv);
 
           if (val.is_exception())
           {
@@ -358,20 +315,37 @@ namespace ccf::gov::endpoints
             js_context.add_extension(
               std::make_shared<ccf::js::extensions::GovEffectsExtension>(&tx));
 
-            auto apply_func = js_context.get_exported_function(
-              constitution,
-              "apply",
-              fmt::format("{}[0]", ccf::Tables::CONSTITUTION));
+            const ccf::js::core::RuntimeLimitsScope limits(
+              js_context,
+              tx.ro<ccf::JSEngine>(ccf::Tables::JSENGINE)->get(),
+              js::core::RuntimeLimitsPolicy::NO_LOWER_THAN_DEFAULTS);
+            JS_UpdateStackTop(js_context.runtime());
+
+            js::core::JSWrappedValue apply_func;
+            try
+            {
+              apply_func = js_context.get_exported_function(
+                constitution,
+                "apply",
+                fmt::format("{}[0]", ccf::Tables::CONSTITUTION));
+            }
+            catch (const std::exception& exc)
+            {
+              proposal_info.state = ProposalState::FAILED;
+              std::string reason = js_context.interrupt_data.request_timed_out ?
+                "Operation took too long to complete." :
+                exc.what();
+              proposal_info.failure = ccf::jsgov::Failure{
+                fmt::format("Failed to apply(): {}", reason), std::nullopt};
+              proposal_info_handle->put(proposal_id, proposal_info);
+              return;
+            }
 
             std::vector<js::core::JSWrappedValue> argv = {
               js_context.new_string(proposal),
               js_context.new_string(proposal_id)};
 
-            auto val = js_context.call_with_rt_options(
-              apply_func,
-              argv,
-              tx.ro<ccf::JSEngine>(ccf::Tables::JSENGINE)->get(),
-              js::core::RuntimeLimitsPolicy::NO_LOWER_THAN_DEFAULTS);
+            auto val = js_context.inner_call(apply_func, argv);
 
             if (val.is_exception())
             {
@@ -414,14 +388,18 @@ namespace ccf::gov::endpoints
     }
   }
 
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-  inline void init_proposals_handlers(
-    ccf::BaseEndpointRegistry& registry,
-    NetworkState& network,
-    ccf::AbstractNodeContext& node_context)
+  namespace detail
   {
-    //// implementation of TSP interface Proposals
-    auto create_proposal = [&](auto& ctx, ApiVersion api_version) {
+    // Endpoint handlers registered by init_proposals_handlers(), via
+    // forwarding lambdas. Kept out of the registration function so each
+    // handler's complexity is measured on its own.
+    template <typename Ctx>
+    inline void create_proposal(
+      Ctx& ctx,
+      ApiVersion api_version,
+      ccf::AbstractNodeContext& node_context,
+      ccf::NetworkState& network)
+    {
       switch (api_version)
       {
         case ApiVersion::preview_v1:
@@ -435,32 +413,28 @@ namespace ccf::gov::endpoints
           ccf::jsgov::ProposalInfo proposal_info;
           std::optional<std::string> constitution;
 
-          // Construct proposal_id, as digest of request and root
-          ProposalId proposal_id;
-          std::vector<uint8_t> request_digest;
+          const auto root_at_read = ctx.tx.get_root_at_read_version();
+          if (!root_at_read.has_value())
           {
-            auto root_at_read = ctx.tx.get_root_at_read_version();
-            if (!root_at_read.has_value())
-            {
-              detail::set_gov_error(
-                ctx.rpc_ctx,
-                HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                ccf::errors::InternalError,
-                "Proposal failed to bind to state.");
-              return;
-            }
-
-            auto hasher = ccf::crypto::make_incremental_sha256();
-            hasher->update_hash(root_at_read.value().h);
-
-            request_digest = ccf::crypto::sha256(
-              cose_ident.signature.data(), cose_ident.signature.size());
-
-            hasher->update_hash(request_digest);
-
-            const ccf::crypto::Sha256Hash proposal_hash = hasher->finalise();
-            proposal_id = proposal_hash.hex_str();
+            detail::set_gov_error(
+              ctx.rpc_ctx,
+              HTTP_STATUS_INTERNAL_SERVER_ERROR,
+              ccf::errors::InternalError,
+              "Proposal failed to bind to state.");
+            return;
           }
+          if (!cose_ident.proposal_tbs_digest.has_value())
+          {
+            detail::set_gov_error(
+              ctx.rpc_ctx,
+              HTTP_STATUS_INTERNAL_SERVER_ERROR,
+              ccf::errors::InternalError,
+              "Missing verified proposal digest.");
+            return;
+          }
+          const auto& tbs_digest = *cose_ident.proposal_tbs_digest;
+          const ProposalId proposal_id =
+            crypto::Sha256Hash(*root_at_read, tbs_digest).hex_str();
 
           // Validate proposal, by calling into JS constitution
           {
@@ -478,18 +452,39 @@ namespace ccf::gov::endpoints
             }
 
             js::CommonContextWithLocalTx context(js::TxAccess::GOV_RO, &ctx.tx);
+            context.add_extension(
+              std::make_shared<ccf::js::extensions::GovExtension>());
 
-            auto validate_func = context.get_exported_function(
-              constitution.value(),
-              "validate",
-              fmt::format("{}[0]", ccf::Tables::CONSTITUTION));
-
-            auto proposal_arg = context.new_string_len(cose_ident.content);
-            auto validate_result = context.call_with_rt_options(
-              validate_func,
-              {proposal_arg},
+            const ccf::js::core::RuntimeLimitsScope limits(
+              context,
               ctx.tx.template ro<ccf::JSEngine>(ccf::Tables::JSENGINE)->get(),
               js::core::RuntimeLimitsPolicy::NO_LOWER_THAN_DEFAULTS);
+            JS_UpdateStackTop(context.runtime());
+
+            ccf::js::core::JSWrappedValue validate_func;
+            try
+            {
+              validate_func = context.get_exported_function(
+                constitution.value(),
+                "validate",
+                fmt::format("{}[0]", ccf::Tables::CONSTITUTION));
+            }
+            catch (const std::exception& exc)
+            {
+              std::string reason = context.interrupt_data.request_timed_out ?
+                "Operation took too long to complete." :
+                exc.what();
+              detail::set_gov_error(
+                ctx.rpc_ctx,
+                HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                ccf::errors::InternalError,
+                fmt::format("Failed to load validate: {}", reason));
+              return;
+            }
+
+            auto proposal_arg = context.new_string_len(cose_ident.content);
+            auto validate_result =
+              context.inner_call(validate_func, {proposal_arg});
 
             // Handle error cases of validation
             {
@@ -571,8 +566,15 @@ namespace ccf::gov::endpoints
 
               proposal_info_handle->put(proposal_id, proposal_info);
 
+              // The signed payload is the proposal body, which has just been
+              // written to the proposals table, so the governance history
+              // only records the envelope with the payload detached (nil), to
+              // avoid storing every proposal twice. Auditors verify this
+              // entry against the proposal stored in the same transaction.
               detail::record_cose_governance_history(
-                ctx.tx, cose_ident.member_id, cose_ident.envelope);
+                ctx.tx,
+                cose_ident.member_id,
+                ccf::cose::edit::detach_payload(cose_ident.envelope));
             }
           }
 
@@ -601,25 +603,30 @@ namespace ccf::gov::endpoints
             const auto created_at_str = fmt::format(
               "{:0>10}", cose_ident.protected_header.gov_msg_created_at);
 
+            using Status = detail::ProposalSubmissionResult::Status;
             const auto subtime_result =
               detail::validate_proposal_submission_time(
-                ctx.tx, created_at_str, request_digest, proposal_id);
+                ctx.tx,
+                created_at_str,
+                tbs_digest,
+                cose_ident.signature,
+                proposal_id);
             switch (subtime_result.status)
             {
-              case detail::ProposalSubmissionResult::Status::TooOld:
+              case Status::TooOld:
               {
                 detail::set_gov_error(
                   ctx.rpc_ctx,
                   HTTP_STATUS_BAD_REQUEST,
                   ccf::errors::ProposalCreatedTooLongAgo,
                   fmt::format(
-                    "Proposal created too long ago, created_at must be greater "
-                    "than {}",
+                    "Proposal created too long ago, created_at must be at "
+                    "least {}",
                     subtime_result.info));
                 return;
               }
 
-              case detail::ProposalSubmissionResult::Status::DuplicateInWindow:
+              case Status::DuplicateInWindow:
               {
                 detail::set_gov_error(
                   ctx.rpc_ctx,
@@ -631,7 +638,7 @@ namespace ccf::gov::endpoints
                 return;
               }
 
-              case detail::ProposalSubmissionResult::Status::Acceptable:
+              case Status::Acceptable:
               {
                 break;
               }
@@ -679,18 +686,11 @@ namespace ccf::gov::endpoints
           }
         }
       }
-    };
-    registry
-      .make_endpoint(
-        "/members/proposals:create",
-        HTTP_POST,
-        api_version_adapter(create_proposal),
-        detail::active_member_sig_only_policies("proposal"))
-      .set_auto_schema<ds::openapi::Cose, api::Proposal>()
-      .set_openapi_summary("Create a governance proposal")
-      .install();
+    }
 
-    auto withdraw_proposal = [&](auto& ctx, ApiVersion api_version) {
+    template <typename Ctx>
+    inline void withdraw_proposal(Ctx& ctx, ApiVersion api_version)
+    {
       switch (api_version)
       {
         case ApiVersion::preview_v1:
@@ -775,20 +775,11 @@ namespace ccf::gov::endpoints
           return;
         }
       }
-    };
-    registry
-      .make_endpoint(
-        "/members/proposals/{proposalId}:withdraw",
-        HTTP_POST,
-        api_version_adapter(withdraw_proposal),
-        detail::active_member_sig_only_policies("withdrawal"))
-      .set_auto_schema<ds::openapi::Cose, api::Proposal>()
-      .add_openapi_response<void>(
-        HTTP_STATUS_NO_CONTENT, "The proposal no longer exists.")
-      .set_openapi_summary("Withdraw a governance proposal")
-      .install();
+    }
 
-    auto get_proposal = [&](auto& ctx, ApiVersion api_version) {
+    template <typename Ctx>
+    inline void get_proposal(Ctx& ctx, ApiVersion api_version)
+    {
       switch (api_version)
       {
         case ApiVersion::preview_v1:
@@ -822,18 +813,11 @@ namespace ccf::gov::endpoints
           return;
         }
       }
-    };
-    registry
-      .make_read_only_endpoint(
-        "/members/proposals/{proposalId}",
-        HTTP_GET,
-        api_version_adapter(get_proposal),
-        no_auth_required)
-      .set_auto_schema<void, api::Proposal>()
-      .set_openapi_summary("Get a governance proposal")
-      .install();
+    }
 
-    auto list_proposals = [&](auto& ctx, ApiVersion api_version) {
+    template <typename Ctx>
+    inline void list_proposals(Ctx& ctx, ApiVersion api_version)
+    {
       switch (api_version)
       {
         case ApiVersion::preview_v1:
@@ -858,18 +842,11 @@ namespace ccf::gov::endpoints
           return;
         }
       }
-    };
-    registry
-      .make_read_only_endpoint(
-        "/members/proposals",
-        HTTP_GET,
-        api_version_adapter(list_proposals),
-        no_auth_required)
-      .set_auto_schema<void, api::ProposalList>()
-      .set_openapi_summary("List governance proposals")
-      .install();
+    }
 
-    auto get_actions = [&](auto& ctx, ApiVersion api_version) {
+    template <typename Ctx>
+    inline void get_actions(Ctx& ctx, ApiVersion api_version)
+    {
       switch (api_version)
       {
         case ApiVersion::preview_v1:
@@ -904,21 +881,18 @@ namespace ccf::gov::endpoints
           break;
         }
       }
-    };
-    registry
-      .make_read_only_endpoint(
-        "/members/proposals/{proposalId}/actions",
-        HTTP_GET,
-        api_version_adapter(get_actions),
-        no_auth_required)
-      .set_auto_schema<void, nlohmann::json>()
-      .set_openapi_summary("Get a proposal's actions")
-      .install();
+    }
 
-    //// implementation of TSP interface Ballots
-    auto submit_ballot = [&](
-                           ccf::endpoints::EndpointContext& ctx,
-                           ApiVersion api_version) {
+    // Not templated on Ctx, unlike the other handlers here: the original
+    // lambda took a concrete ccf::endpoints::EndpointContext&, so its body
+    // relies on non-dependent lookup (e.g. ballot_it.value().get<...>())
+    // that a template parameter would turn into dependent names.
+    inline void submit_ballot(
+      ccf::endpoints::EndpointContext& ctx,
+      ApiVersion api_version,
+      ccf::AbstractNodeContext& node_context,
+      ccf::NetworkState& network)
+    {
       switch (api_version)
       {
         case ApiVersion::preview_v1:
@@ -1078,18 +1052,11 @@ namespace ccf::gov::endpoints
           return;
         }
       }
-    };
-    registry
-      .make_endpoint(
-        "/members/proposals/{proposalId}/ballots/{memberId}:submit",
-        HTTP_POST,
-        api_version_adapter(submit_ballot),
-        detail::active_member_sig_only_policies("ballot"))
-      .set_auto_schema<ds::openapi::Cose, api::Proposal>()
-      .set_openapi_summary("Submit a ballot")
-      .install();
+    }
 
-    auto get_ballot = [&](auto& ctx, ApiVersion api_version) {
+    template <typename Ctx>
+    inline void get_ballot(Ctx& ctx, ApiVersion api_version)
+    {
       switch (api_version)
       {
         case ApiVersion::preview_v1:
@@ -1150,6 +1117,101 @@ namespace ccf::gov::endpoints
           return;
         }
       }
+    }
+  }
+
+  inline void init_proposals_handlers(
+    ccf::BaseEndpointRegistry& registry,
+    NetworkState& network,
+    ccf::AbstractNodeContext& node_context)
+  {
+    //// implementation of TSP interface Proposals
+    auto create_proposal = [&network,
+                            &node_context](auto& ctx, ApiVersion api_version) {
+      detail::create_proposal(ctx, api_version, node_context, network);
+    };
+    registry
+      .make_endpoint(
+        "/members/proposals:create",
+        HTTP_POST,
+        api_version_adapter(create_proposal),
+        detail::active_member_sig_only_policies("proposal"))
+      .set_auto_schema<ds::openapi::Cose, api::Proposal>()
+      .set_openapi_summary("Create a governance proposal")
+      .install();
+
+    auto withdraw_proposal = [](auto& ctx, ApiVersion api_version) {
+      detail::withdraw_proposal(ctx, api_version);
+    };
+    registry
+      .make_endpoint(
+        "/members/proposals/{proposalId}:withdraw",
+        HTTP_POST,
+        api_version_adapter(withdraw_proposal),
+        detail::active_member_sig_only_policies("withdrawal"))
+      .set_auto_schema<ds::openapi::Cose, api::Proposal>()
+      .add_openapi_response<void>(
+        HTTP_STATUS_NO_CONTENT, "The proposal no longer exists.")
+      .set_openapi_summary("Withdraw a governance proposal")
+      .install();
+
+    auto get_proposal = [](auto& ctx, ApiVersion api_version) {
+      detail::get_proposal(ctx, api_version);
+    };
+    registry
+      .make_read_only_endpoint(
+        "/members/proposals/{proposalId}",
+        HTTP_GET,
+        api_version_adapter(get_proposal),
+        no_auth_required)
+      .set_auto_schema<void, api::Proposal>()
+      .set_openapi_summary("Get a governance proposal")
+      .install();
+
+    auto list_proposals = [](auto& ctx, ApiVersion api_version) {
+      detail::list_proposals(ctx, api_version);
+    };
+    registry
+      .make_read_only_endpoint(
+        "/members/proposals",
+        HTTP_GET,
+        api_version_adapter(list_proposals),
+        no_auth_required)
+      .set_auto_schema<void, api::ProposalList>()
+      .set_openapi_summary("List governance proposals")
+      .install();
+
+    auto get_actions = [](auto& ctx, ApiVersion api_version) {
+      detail::get_actions(ctx, api_version);
+    };
+    registry
+      .make_read_only_endpoint(
+        "/members/proposals/{proposalId}/actions",
+        HTTP_GET,
+        api_version_adapter(get_actions),
+        no_auth_required)
+      .set_auto_schema<void, nlohmann::json>()
+      .set_openapi_summary("Get a proposal's actions")
+      .install();
+
+    //// implementation of TSP interface Ballots
+    auto submit_ballot = [&network, &node_context](
+                           ccf::endpoints::EndpointContext& ctx,
+                           ApiVersion api_version) {
+      detail::submit_ballot(ctx, api_version, node_context, network);
+    };
+    registry
+      .make_endpoint(
+        "/members/proposals/{proposalId}/ballots/{memberId}:submit",
+        HTTP_POST,
+        api_version_adapter(submit_ballot),
+        detail::active_member_sig_only_policies("ballot"))
+      .set_auto_schema<ds::openapi::Cose, api::Proposal>()
+      .set_openapi_summary("Submit a ballot")
+      .install();
+
+    auto get_ballot = [](auto& ctx, ApiVersion api_version) {
+      detail::get_ballot(ctx, api_version);
     };
     registry
       .make_read_only_endpoint(

@@ -23,16 +23,11 @@ env:
 
 jobs:
   vmss-virtual-a:
-    name: "VMSS Virtual A" # CI Checks, Clang Tidy, Python package tests, Doc build, Unit tests, e2e (bucket_a)
-    runs-on:
-      [
-        self-hosted,
-        1ES.Pool=gha-vmss-d16av6-ci,
-        "JobId=ci_build_tidy-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}",
-      ]
+    name: "VMSS Virtual A" # CI Checks, Clang Tidy, Python package tests, Unit tests, e2e (bucket_a)
+    runs-on: [gha-vmss-d16av7-ci]
     container:
       image: mcr.microsoft.com/azurelinux/base/core:3.0
-      options: --user root --publish-all --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_PTRACE
+      options: --user root --publish-all --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_PTRACE --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 --sysctl net.ipv6.conf.lo.disable_ipv6=0
 
     steps:
       - name: "Checkout dependencies"
@@ -41,7 +36,7 @@ jobs:
           set -ex
           gpg --import /etc/pki/rpm-gpg/MICROSOFT-RPM-GPG-KEY
           tdnf -y update
-          tdnf -y install ca-certificates git
+          tdnf -y install ca-certificates git tar zstd
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,8 +44,6 @@ jobs:
 
       - name: "Install dependencies"
         uses: ./.github/actions/install-ci-dependencies
-        with:
-          python-requirements: doc/requirements.txt,doc/historical_ccf_requirements.txt,tests/requirements.txt
 
       - name: "Install development dependencies"
         shell: bash
@@ -69,6 +62,12 @@ jobs:
           ninja
         shell: bash
 
+      - name: "Check C++ case scopes"
+        shell: bash
+        run: |
+          set -ex
+          ./scripts/clang-tidier.py -p build -j auto
+
       - name: "Run tests for Python package"
         run: |
           set -ex
@@ -77,17 +76,7 @@ jobs:
           uv pip install -q pytest
           uv pip install -q -e python
           cd python
-          pytest
-
-      - name: "Check doc builds with no warnings"
-        run: |
-          set -ex
-          python3 -m venv --without-pip env
-          source env/bin/activate
-          uv pip install -e ./python
-          uv pip install -r doc/requirements.txt
-          uv pip install -r doc/historical_ccf_requirements.txt
-          sphinx-build --fail-on-warning -b html doc doc/html
+          python ../tests/infra/test_reporting.py pytest
 
       - name: "Run Unit tests"
         run: |
@@ -96,13 +85,14 @@ jobs:
           ./tests.sh --output-on-failure -L unit -j$(nproc --all)
 
       - name: "Run e2e tests (bucket_a)"
+        shell: bash
         run: |
           set -ex
           cd build
-          ./tests.sh --timeout 360 --output-on-failure -L bucket_a
+          ./tests.sh --timeout 360 --output-on-failure -L bucket_a -j2
 
       - name: "Upload logs for virtual A"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-azurelinux-virtual-a
           path: |
@@ -110,19 +100,16 @@ jobs:
             build/workspace/*/out
             build/workspace/*/err
             build/workspace/*/*.ledger/*
+            build/workspace/*/*.ledger.*/*
             build/workspace/*/stack_trace
+            build/workspace/*_trace/*.msgpack
             build/workspace/**/openapi_coverage.json
           if-no-files-found: ignore
         if: success() || failure()
 
   vmss-virtual-b:
     name: "VMSS Virtual B" # End-to-end tests (bucket_b)
-    runs-on:
-      [
-        self-hosted,
-        1ES.Pool=gha-vmss-d16av6-ci,
-        "JobId=ci_build_test_virtual-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}",
-      ]
+    runs-on: [gha-vmss-d16av7-ci-b]
     container:
       image: mcr.microsoft.com/azurelinux/base/core:3.0
       options: --user root --publish-all --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_PTRACE --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 --sysctl net.ipv6.conf.lo.disable_ipv6=0
@@ -160,7 +147,7 @@ jobs:
           mkdir build
           cd build
           cmake -GNinja -DCMAKE_BUILD_TYPE=Debug ..
-          ninja
+          ninja bucket_b
         shell: bash
 
       - name: "Test virtual"
@@ -174,7 +161,7 @@ jobs:
         shell: bash
 
       - name: "Upload logs for virtual B"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-azurelinux-virtual-b
           path: |
@@ -182,19 +169,16 @@ jobs:
             build/workspace/*/out
             build/workspace/*/err
             build/workspace/*/*.ledger/*
+            build/workspace/*/*.ledger.*/*
             build/workspace/*/stack_trace
+            build/workspace/*_trace/*.msgpack
             build/workspace/**/openapi_coverage.json
           if-no-files-found: ignore
         if: success() || failure()
 
   vmss-virtual-c:
     name: "VMSS Virtual C" # End-to-end tests (bucket_c)
-    runs-on:
-      [
-        self-hosted,
-        1ES.Pool=gha-vmss-d16av6-ci,
-        "JobId=ci_build_test_virtual_rest-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}",
-      ]
+    runs-on: [gha-vmss-d16av7-ci-c]
     container:
       image: mcr.microsoft.com/azurelinux/base/core:3.0
       options: --user root --publish-all --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_PTRACE --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 --sysctl net.ipv6.conf.lo.disable_ipv6=0
@@ -215,6 +199,10 @@ jobs:
       - name: "Install dependencies"
         uses: ./.github/actions/install-ci-dependencies
 
+      # cft_driver links the consensus scenarios, which lake builds.
+      - name: "Install Lean"
+        uses: ./.github/actions/install-lean
+
       - name: "Build Debug"
         run: |
           set -ex
@@ -222,7 +210,7 @@ jobs:
           mkdir build
           cd build
           cmake -GNinja -DCMAKE_BUILD_TYPE=Debug ..
-          ninja
+          ninja bucket_c partitions
         shell: bash
 
       - name: "Test virtual"
@@ -242,7 +230,7 @@ jobs:
           ./tests.sh --timeout 360 --output-on-failure -L partitions -C partitions
 
       - name: "Upload logs for virtual C"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-azurelinux-virtual-c
           path: |
@@ -250,105 +238,16 @@ jobs:
             build/workspace/*/out
             build/workspace/*/err
             build/workspace/*/*.ledger/*
+            build/workspace/*/*.ledger.*/*
             build/workspace/*/stack_trace
-            build/workspace/**/openapi_coverage.json
-          if-no-files-found: ignore
-        if: success() || failure()
-
-  aci_snp_milan:
-    name: "ACI SNP Milan"
-    runs-on:
-      [
-        self-hosted,
-        1ES.Pool=gha-c-aci-ci,
-        "JobId=aci_snp_milan-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}",
-      ]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: "Dump environment"
-        run: |
-          set -ex
-          # Dump environment variables, extract Fabric_NodeIPOrFQDN
-          # and save it to a file for reconfiguration test using THIM.
-          { cat /proc/*/environ 2>/dev/null || true; } | tr '\000' '\n' | sort -u | grep Fabric_NodeIPOrFQDN > /Fabric_NodeIPOrFQDN
-          echo "::group::Disk usage"
-          df -kh
-          echo "::endgroup::"
-          echo "::group::Mounts"
-          mount
-          echo "::endgroup::"
-          echo "::group::CPU Info"
-          cat /proc/cpuinfo
-          echo "::endgroup::"
-        shell: bash
-
-      - name: "Confirm running on SEV-SNP Milan"
-        run: |
-          set -ex
-          python3 tests/infra/platform_detection.py snp milan
-        shell: bash
-
-      - name: "Build Debug"
-        run: |
-          set -ex
-          git config --global --add safe.directory /__w/CCF/CCF
-          mkdir build
-          cd build
-          cmake -GNinja -DCMAKE_BUILD_TYPE=Debug -DWORKER_THREADS=1 ..
-          ninja
-        shell: bash
-
-      - name: "Tests"
-        run: |
-          set -ex
-          cd build
-          rm -rf /github/home/.cache
-          mkdir -p /github/home/.cache
-          ./tests.sh --timeout 360 --output-on-failure -C snp -L snp
-          ./tests.sh --timeout 360 --output-on-failure -R code_update
-          ./tests.sh --timeout 360 -V -R '^ledger_bench$'
-        shell: bash
-        env:
-          CCF_TEST_SYNC_AFTER_SETUP: 1
-          ELECTION_TIMEOUT_MS: 10000
-
-      - name: "Capture dmesg"
-        run: |
-          set -ex
-          echo "::group::Disk usage"
-          df -kh
-          echo "::endgroup::"
-          dmesg > dmesg.log
-        shell: bash
-        if: success() || failure()
-
-      - name: "Upload logs"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: logs-aci-snp-milan
-          path: |
-            dmesg.log
-            build/workspace/*/*.config.json
-            build/workspace/*/out
-            build/workspace/*/err
-            build/workspace/*/*.ledger/*
-            build/workspace/*/stack_trace
+            build/workspace/*_trace/*.msgpack
             build/workspace/**/openapi_coverage.json
           if-no-files-found: ignore
         if: success() || failure()
 
   aci_snp_genoa:
     name: "ACI SNP Genoa"
-    runs-on:
-      [
-        self-hosted,
-        1ES.Pool=gha-aci-genoa,
-        "JobId=aci_snp_genoa-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}",
-      ]
+    runs-on: [gha-aci-genoa]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -378,6 +277,20 @@ jobs:
           python3 tests/infra/platform_detection.py snp genoa
         shell: bash
 
+      - name: "Build Lean recovery trace replayer"
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf \
+            https://raw.githubusercontent.com/leanprover/elan/58e8d545e33641f66dbcbd22c4283109e71757be/elan-init.sh \
+            -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          rm /tmp/elan-init.sh
+          export PATH="${HOME}/.elan/bin:${PATH}"
+          elan toolchain install "$(cat lean/lean-toolchain)"
+          cd lean/disaster-recovery
+          lake build disaster-recovery-replay
+        shell: bash
+
       - name: "Build Debug"
         run: |
           set -ex
@@ -385,7 +298,7 @@ jobs:
           mkdir build
           cd build
           cmake -GNinja -DCMAKE_BUILD_TYPE=Debug -DWORKER_THREADS=1 ..
-          ninja
+          ninja snp code_update_test ledger_bench
         shell: bash
 
       - name: "Tests"
@@ -400,6 +313,8 @@ jobs:
         shell: bash
         env:
           CCF_TEST_SYNC_AFTER_SETUP: 1
+          CCF_RECOVERY_TRACE: 1
+          CCF_LEAN_TRACE_REPLAYER: ${{ github.workspace }}/lean/disaster-recovery/.lake/build/bin/disaster-recovery-replay
           ELECTION_TIMEOUT_MS: 10000
 
       - name: "Capture dmesg"
@@ -413,7 +328,7 @@ jobs:
         if: success() || failure()
 
       - name: "Upload logs"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-caci-snp-genoa
           path: |
@@ -422,7 +337,62 @@ jobs:
             build/workspace/*/out
             build/workspace/*/err
             build/workspace/*/*.ledger/*
+            build/workspace/*/*.ledger.*/*
             build/workspace/*/stack_trace
+            build/workspace/*_trace/*.msgpack
             build/workspace/**/openapi_coverage.json
           if-no-files-found: ignore
         if: success() || failure()
+
+  cft_replay:
+    name: "Replay e2e consensus traces"
+    needs: [vmss-virtual-a, vmss-virtual-b, vmss-virtual-c]
+    # Replay uploaded logs even if a Virtual job fails, but skip if cancelled.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache CCF consensus replay
+        id: replay_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: lean/consensus/.lake/build/bin/consensus-replay
+          key: >-
+            consensus-replay-${{ runner.os }}-${{ runner.arch }}-${{
+              hashFiles('lean/lean-toolchain', 'lean/common/**', 'lean/consensus/**')
+            }}
+
+      - name: Install Lean
+        if: steps.replay_cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/install-lean
+
+      - name: Build CCF consensus replay
+        if: steps.replay_cache.outputs.cache-hit != 'true'
+        working-directory: lean/consensus
+        run: |
+          set -euo pipefail
+          lake build --wfail consensus-replay
+
+      - name: Download e2e logs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: logs-azurelinux-virtual-*
+          path: ${{ runner.temp }}/e2e-logs
+
+      - name: Install msgpack
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-msgpack
+
+      - name: Validate e2e consensus traces
+        run: |
+          set -euo pipefail
+          tests/cft_trace_validation.py \
+            lean/consensus/.lake/build/bin/consensus-replay "$RUNNER_TEMP/e2e-logs"

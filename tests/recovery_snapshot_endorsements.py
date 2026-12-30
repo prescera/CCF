@@ -4,7 +4,9 @@
 import copy
 import hashlib
 import os
+import re
 import shutil
+import time
 
 import ccf.ledger
 import infra.e2e_args
@@ -111,14 +113,21 @@ def _copy_ledger_prefix(source_dirs, destination, first_excluded_seqno):
     assert copied > 0
 
 
-def _assert_node_snapshot_unchanged(
-    network, node, snapshot_name, expected_snapshot_digest
-):
-    snapshots_dir = network.get_committed_snapshots(node, force_txs=False)
-    snapshot_path = os.path.join(snapshots_dir, snapshot_name)
-    assert os.path.isfile(snapshot_path), snapshot_path
-    with open(snapshot_path, "rb") as snapshot_file:
-        assert hashlib.sha256(snapshot_file.read()).digest() == expected_snapshot_digest
+def _assert_node_snapshot_unchanged(node, snapshot_name, expected_snapshot_digest):
+    snapshot_paths = [
+        path
+        for path in node.get_snapshots(include_read_only=True)
+        if os.path.basename(path) == snapshot_name
+    ]
+    assert (
+        snapshot_paths
+    ), f"Snapshot {snapshot_name} not found on node {node.local_node_id}"
+    for snapshot_path in snapshot_paths:
+        with open(snapshot_path, "rb") as snapshot_file:
+            assert (
+                hashlib.sha256(snapshot_file.read()).digest()
+                == expected_snapshot_digest
+            ), snapshot_path
 
 
 def run_recovery_snapshot_endorsements(args):
@@ -131,19 +140,15 @@ def run_recovery_snapshot_endorsements(args):
         initial_network.start_and_open(args)
         primary, _ = initial_network.find_primary()
 
-        app.LoggingTxs("user0").issue(
+        target = app.LoggingTxs("user0").issue(
             initial_network,
             number_txs=2,
             send_private=False,
             send_public=True,
             wait_for_sync=True,
         )
-        snapshot_trigger = primary.trigger_snapshot()
-        initial_network.get_committed_snapshots(
-            primary,
-            target_seqno=snapshot_trigger.seqno,
-            wait_for_target_seqno=True,
-        )
+        primary.trigger_snapshot()
+        primary.wait_for_snapshot(target.seqno)
         app.LoggingTxs("user0").issue(
             initial_network,
             number_txs=2,
@@ -189,6 +194,41 @@ def run_recovery_snapshot_endorsements(args):
             source_snapshot_bytes = snapshot_file.read()
         snapshot_digest = hashlib.sha256(source_snapshot_bytes).digest()
 
+        newest_seqno = infra.node.get_snapshot_seqnos(malformed_snapshot_name)[0] + 1
+        corrupt_body = bytearray(source_snapshot_bytes)
+        corrupt_body[ccf.ledger.LEDGER_HEADER_SIZE] ^= 1
+        with open(
+            os.path.join(
+                source_snapshots_dir,
+                f"snapshot_{newest_seqno}_{newest_seqno + 1}.committed",
+            ),
+            "wb",
+        ) as snapshot_file:
+            snapshot_file.write(corrupt_body)
+
+        # Preserve the signature and body, but claim a different snapshot seqno.
+        wrong_seqno = infra.node.get_snapshot_seqnos(snapshot_name)[0] + 1
+        assert wrong_seqno < infra.node.get_snapshot_seqnos(malformed_snapshot_name)[0]
+        shutil.copy(
+            source_snapshot_path,
+            os.path.join(
+                source_snapshots_dir,
+                f"snapshot_{wrong_seqno}_{wrong_seqno + 1}.committed",
+            ),
+        )
+
+        # The final COSE_Sign1 array element is the signature byte string.
+        invalid_signature = bytearray(source_snapshot_bytes)
+        invalid_signature[-1] ^= 1
+        with open(
+            os.path.join(
+                source_snapshots_dir,
+                f"snapshot_{newest_seqno}_{newest_seqno + 2}.committed",
+            ),
+            "wb",
+        ) as snapshot_file:
+            snapshot_file.write(invalid_signature)
+
         first_recovery, first_args = _recover_and_open(
             initial_network, args, f"{args.label}_identity_1"
         )
@@ -220,27 +260,136 @@ def run_recovery_snapshot_endorsements(args):
         try:
             valid_primary, _ = valid_attempt.find_primary()
             logs = _logs(valid_primary)
-            scan_log = "scanning the public ledger suffix for COSE endorsements"
-            validated_log = "Validated 2 recovery snapshot endorsement(s) in memory"
-            snapshot_body_log = "Deserialising snapshot (size:"
-            public_recovery_log = "Starting to read public ledger"
-            malformed_log = (
-                "Recovery snapshot recovery_snapshot_endorsements_source/"
-                f"{malformed_snapshot_name} cannot be verified"
-            )
+            expected_seqno = infra.node.get_snapshot_seqnos(snapshot_name)[0]
+            startup_seqnos = [
+                int(seqno)
+                for seqno in re.findall(
+                    r"Setting startup snapshot seqno to (\d+)", logs
+                )
+            ]
+            assert startup_seqnos == [expected_seqno], startup_seqnos
             assert (
-                logs.index(malformed_log)
-                < logs.index("Looking for an older snapshot")
-                < logs.index(scan_log)
-                < logs.index(validated_log)
-                < logs.index(snapshot_body_log)
-                < logs.index(public_recovery_log)
-            )
+                f"Selected recovery snapshot recovery_snapshot_endorsements_source/"
+                f"{snapshot_name} at seqno {expected_seqno}"
+            ) in logs
+            assert "does not match receipt claim" in logs
+            assert f"{malformed_snapshot_name} cannot be verified" in logs
+            assert (
+                "Snapshot receipt signature verification failed under the "
+                "endorsed snapshot service identity"
+            ) in logs
+            assert "but its file name claims" in logs
             _assert_node_snapshot_unchanged(
-                valid_attempt, valid_primary, snapshot_name, snapshot_digest
+                valid_primary, snapshot_name, snapshot_digest
             )
+
+            # Keep only the valid candidate for joins and snapshot downloads.
+            join_snapshots_dir = os.path.join(
+                valid_attempt.common_dir, "join_snapshot_endorsements"
+            )
+            os.makedirs(join_snapshots_dir)
+            shutil.copy(source_snapshot_path, join_snapshots_dir)
+            for path in valid_primary.get_snapshots():
+                if os.path.basename(path) != snapshot_name:
+                    os.remove(path)
+
+            def join(network, snapshots_dir):
+                node = network.create_node()
+                network.join_node(
+                    node,
+                    args.package,
+                    args,
+                    recovery=True,
+                    copy_ledger=False,
+                    from_snapshot=snapshots_dir is not None,
+                    snapshots_dir=snapshots_dir,
+                )
+                node.wait_for_node_to_join(timeout=args.ledger_recovery_timeout)
+                assert "using join response endorsements" in _logs(node)
+
+            join(valid_attempt, join_snapshots_dir)
+
+            served_snapshot_path = next(
+                path
+                for path in valid_primary.get_snapshots()
+                if os.path.basename(path) == snapshot_name
+            )
+            retrying_joiner = valid_attempt.create_node()
+            valid_attempt.setup_join_node(
+                retrying_joiner,
+                args.package,
+                args,
+                recovery=True,
+                copy_ledger=False,
+                from_snapshot=False,
+            )
+            try:
+                with open(served_snapshot_path, "wb") as snapshot_file:
+                    snapshot_file.write(invalid_signature)
+                retrying_joiner.complete_join()
+                deadline = time.monotonic() + args.ledger_recovery_timeout
+                while "Failed to verify startup snapshot" not in _logs(retrying_joiner):
+                    assert time.monotonic() < deadline, "Download was not rejected"
+                    time.sleep(0.1)
+                assert not retrying_joiner.get_snapshots()
+            finally:
+                shutil.copy(source_snapshot_path, served_snapshot_path)
+            retrying_joiner.wait_for_node_to_join(timeout=args.ledger_recovery_timeout)
+            assert "using join response endorsements" in _logs(retrying_joiner)
+            _assert_node_snapshot_unchanged(
+                retrying_joiner, snapshot_name, snapshot_digest
+            )
+
+            # An elected public-only joiner must supply the chain too.
+            valid_primary.suspend()
+            try:
+                valid_attempt.wait_for_new_primary(valid_primary)
+                join(valid_attempt, join_snapshots_dir)
+            finally:
+                valid_primary.resume()
+
+            corrupt_snapshots_dir = os.path.join(
+                valid_attempt.common_dir, "join_snapshot_invalid_signature"
+            )
+            os.makedirs(corrupt_snapshots_dir)
+            with open(os.path.join(corrupt_snapshots_dir, snapshot_name), "wb") as f:
+                f.write(invalid_signature)
+            invalid_joiner = valid_attempt.create_node()
+            valid_attempt.setup_join_node(
+                invalid_joiner,
+                args.package,
+                args,
+                recovery=True,
+                copy_ledger=False,
+                from_snapshot=True,
+                snapshots_dir=corrupt_snapshots_dir,
+            )
+            invalid_joiner.complete_join()
+            assert invalid_joiner.remote.check_done(
+                timeout=args.ledger_recovery_timeout
+            )
+            logs = _logs(invalid_joiner)
+            assert "Failed to verify startup snapshot" in logs
+            assert "Node has now joined the network" not in logs
         finally:
             _stop_incomplete_recovery(valid_attempt)
+
+        ledger_only_attempt = _start_recovery_attempt(
+            second_recovery,
+            second_args,
+            f"{args.label}_ledger_only_chain",
+            current_ledger_dir,
+            committed_ledger_dirs,
+            None,
+            target_identity_file,
+            102,
+        )
+        try:
+            ledger_only_primary, _ = ledger_only_attempt.find_primary()
+            assert "Setting startup snapshot seqno" not in _logs(ledger_only_primary)
+            join(ledger_only_attempt, join_snapshots_dir)
+        finally:
+            _stop_incomplete_recovery(ledger_only_attempt)
 
         incomplete_ledger_dir = os.path.join(
             second_recovery.common_dir, "recovery_snapshot_incomplete_ledger"
@@ -271,8 +420,9 @@ def run_recovery_snapshot_endorsements(args):
             logs = _logs(fallback_primary)
             assert "No usable local snapshot found" in logs
             assert "Setting startup snapshot seqno" not in logs
+            assert "Selected recovery snapshot" not in logs
             _assert_node_snapshot_unchanged(
-                fallback_attempt, fallback_primary, snapshot_name, snapshot_digest
+                fallback_primary, snapshot_name, snapshot_digest
             )
         finally:
             _stop_incomplete_recovery(fallback_attempt)

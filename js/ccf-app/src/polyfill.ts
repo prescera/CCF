@@ -31,6 +31,8 @@ import type {
   DigestAlgorithm,
   SnpAttestation,
   SnpAttestationResult,
+  TdxAttestation,
+  TdxAttestationResult,
   SigningAlgorithm,
   JsonWebKey,
   JsonWebKeyECPublic,
@@ -720,6 +722,17 @@ class SnpAttestationPolyfill implements SnpAttestation {
 }
 
 (<any>globalThis).snp_attestation = new SnpAttestationPolyfill();
+
+class TdxAttestationPolyfill implements TdxAttestation {
+  verifyTdxAttestation(
+    quote: ArrayBuffer,
+    endorsements?: ArrayBuffer,
+  ): TdxAttestationResult {
+    throw new Error("Method not implemented.");
+  }
+}
+
+(<any>globalThis).tdx_attestation = new TdxAttestationPolyfill();
 
 function nodeBufToArrBuf(buf: Buffer): ArrayBuffer {
   // Note: buf.buffer is not safe, see docs.

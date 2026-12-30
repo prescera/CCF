@@ -5,7 +5,6 @@
 #include "ccf/ds/json.h"
 #include "ccf/service/consensus_type.h"
 #include "ccf/service/tables/code_id.h"
-#include "enclave/interface.h"
 #include "node/rpc/call_types.h"
 
 namespace ccf
@@ -39,10 +38,12 @@ namespace ccf
     sealing_recovery_data,
     code_transparent_statement,
     ledger_sign_mode,
-    join_fetch_count);
+    join_fetch_count,
+    mldsa_supported);
 
-  DECLARE_JSON_TYPE(NetworkIdentity);
+  DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(NetworkIdentity);
   DECLARE_JSON_REQUIRED_FIELDS(NetworkIdentity, cert, priv_key);
+  DECLARE_JSON_OPTIONAL_FIELDS(NetworkIdentity, pq_cert, pq_priv_key);
 
   DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(
     JoinNetworkNodeToNode::Out::NetworkInfo);
@@ -56,7 +57,9 @@ namespace ccf
     JoinNetworkNodeToNode::Out::NetworkInfo,
     service_status,
     endorsed_certificate,
-    cose_signatures_config);
+    cose_signatures_config,
+    node_to_node_tls_addresses,
+    snapshot_verification_info);
 
   DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(JoinNetworkNodeToNode::Out);
   DECLARE_JSON_REQUIRED_FIELDS(JoinNetworkNodeToNode::Out, node_status);
@@ -84,16 +87,10 @@ namespace ccf
     snp_security_policy,
     snp_uvm_endorsements,
     tdx_initdata,
-    sealing_recovery_data);
+    sealing_recovery_data,
+    pq_service_cert);
 
-  DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(GetCommit::Out);
-  DECLARE_JSON_REQUIRED_FIELDS(GetCommit::Out, transaction_id);
-  DECLARE_JSON_OPTIONAL_FIELDS(GetCommit::Out, view_history);
-
-  DECLARE_JSON_TYPE(GetTxStatus::Out);
-  DECLARE_JSON_REQUIRED_FIELDS(GetTxStatus::Out, transaction_id, status);
-
-  DECLARE_JSON_TYPE(GetNetworkInfo::Out);
+  DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(GetNetworkInfo::Out);
   DECLARE_JSON_REQUIRED_FIELDS(
     GetNetworkInfo::Out,
     service_status,
@@ -103,8 +100,9 @@ namespace ccf
     recovery_count,
     service_data,
     current_service_create_txid);
+  DECLARE_JSON_OPTIONAL_FIELDS(GetNetworkInfo::Out, pq_service_certificate);
 
-  DECLARE_JSON_TYPE(GetNode::NodeInfo);
+  DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(GetNode::NodeInfo);
   DECLARE_JSON_REQUIRED_FIELDS(
     GetNode::NodeInfo,
     node_id,
@@ -113,6 +111,7 @@ namespace ccf
     rpc_interfaces,
     node_data,
     last_written);
+  DECLARE_JSON_OPTIONAL_FIELDS(GetNode::NodeInfo, node_to_node_tls_interface);
 
   DECLARE_JSON_TYPE(GetNodes::Out);
   DECLARE_JSON_REQUIRED_FIELDS(GetNodes::Out, nodes);

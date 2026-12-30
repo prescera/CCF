@@ -2,18 +2,18 @@
   "network": {
     "node_to_node_interface": {
       "bind_address": "0.0.0.0:8001",
-      "published_address": "10.43.22.62:8001"
+      "published_address": "<node-1-ip>:8001"
     },
     "rpc_interfaces": {
       "main": {
         "bind_address": "0.0.0.0:8000",
-        "published_address": "10.43.22.62:8000"
+        "published_address": "<node-1-ip>:8000"
       }
     }
   },
   "node_certificate": {
     "subject_alt_names": [
-      "iPAddress:10.43.22.62",
+      "iPAddress:<node-1-ip>",
       "iPAddress:127.0.0.1",
       "dNSName:localhost"
     ]
@@ -33,7 +33,7 @@
     "service_certificate_file": "/host/service_cert.pem",
     "join": {
       "retry_timeout": "2s",
-      "target_rpc_address": "10.43.22.61:8000"
+      "target_rpc_address": "<node-0-ip>:8000"
     }
   }
 }

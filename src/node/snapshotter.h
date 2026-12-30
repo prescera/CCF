@@ -2,13 +2,14 @@
 // Licensed under the Apache 2.0 License.
 #pragma once
 
-#include "ccf/pal/locking.h"
+#include "ccf/ds/locking.h"
 #include "consensus/ledger_enclave_types.h"
 #include "ds/ccf_assert.h"
 #include "ds/internal_logger.h"
 #include "kv/kv_types.h"
 #include "kv/store.h"
 #include "node/network_state.h"
+#include "node/retry_on_compacted_version_conflict.h"
 #include "node/snapshot_serdes.h"
 #include "service/tables/snapshot_evidence.h"
 #include "service/tables/snapshot_status.h"
@@ -36,7 +37,7 @@ namespace ccf
     // Writes committed snapshot files to disk, in-process, on a task thread.
     snapshots::SnapshotWriter snapshot_writer;
 
-    ccf::pal::Mutex lock;
+    ccf::ds::Mutex lock;
 
     std::shared_ptr<ccf::kv::Store> store;
 
@@ -71,8 +72,12 @@ namespace ccf
 
       std::optional<::consensus::Index> evidence_idx = std::nullopt;
 
-      std::optional<std::vector<uint8_t>> cose_sig = std::nullopt;
+      std::optional<CoseSignatureMap> cose_sigs = std::nullopt;
       std::optional<std::vector<uint8_t>> tree = std::nullopt;
+      // Index of the signature that cose_sigs and tree were recorded from.
+      // They are only valid while that signature is not rolled back, and are
+      // only used once it is committed.
+      std::optional<::consensus::Index> receipt_sig_idx = std::nullopt;
 
       // Outputs of the serialise action, handed to the persist action.
       std::shared_ptr<SnapshotSerialisation> serialised;
@@ -84,6 +89,7 @@ namespace ccf
 
       SnapshotInfo() = default;
     };
+
     // Queue of pending snapshots that have been generated, but are not yet
     // committed
     std::map<uint32_t, SnapshotInfo> pending_snapshots;
@@ -110,6 +116,7 @@ namespace ccf
       bool forced;
       bool done;
     };
+
     std::deque<SnapshotEntry> next_snapshot_indices;
 
     static TimePoint time_point_from_snapshot_status(uint64_t timestamp)
@@ -189,7 +196,8 @@ namespace ccf
 
       void do_action() override
       {
-        self->serialise_snapshot_(std::move(snapshot), timestamp, serialised);
+        self->serialise_snapshot_(
+          std::move(snapshot), generation_count, timestamp, serialised);
       }
 
       [[nodiscard]] const std::string& get_name() const override
@@ -203,7 +211,7 @@ namespace ccf
       std::shared_ptr<Snapshotter> self;
       ccf::kv::Version version;
       ::consensus::Index evidence_idx;
-      std::vector<uint8_t> cose_sig;
+      CoseSignatureMap cose_sigs;
       std::vector<uint8_t> tree;
       std::shared_ptr<SnapshotSerialisation> serialised;
 
@@ -213,13 +221,13 @@ namespace ccf
         std::shared_ptr<Snapshotter> _self,
         ccf::kv::Version _version,
         ::consensus::Index _evidence_idx,
-        std::vector<uint8_t> _cose_sig,
+        CoseSignatureMap _cose_sigs,
         std::vector<uint8_t> _tree,
         std::shared_ptr<SnapshotSerialisation> _serialised) :
         self(std::move(_self)),
         version(_version),
         evidence_idx(_evidence_idx),
-        cose_sig(std::move(_cose_sig)),
+        cose_sigs(std::move(_cose_sigs)),
         tree(std::move(_tree)),
         serialised(std::move(_serialised)),
         name(fmt::format("persist-snapshot@{}", version))
@@ -228,7 +236,7 @@ namespace ccf
       void do_action() override
       {
         self->persist_snapshot_(
-          version, evidence_idx, cose_sig, tree, serialised);
+          version, evidence_idx, cose_sigs, tree, serialised);
       }
 
       [[nodiscard]] const std::string& get_name() const override
@@ -239,6 +247,7 @@ namespace ccf
 
     void serialise_snapshot_(
       std::unique_ptr<ccf::kv::AbstractStore::AbstractSnapshot> snapshot,
+      uint32_t generation,
       TimePoint timestamp,
       const std::shared_ptr<SnapshotSerialisation>& serialised)
     {
@@ -253,19 +262,17 @@ namespace ccf
       auto serialised_snapshot = store->serialise_snapshot(std::move(snapshot));
       auto serialised_snapshot_size = serialised_snapshot.size();
 
-      auto tx = store->create_tx();
-      auto* evidence = tx.rw<SnapshotEvidence>(Tables::SNAPSHOT_EVIDENCE);
-      auto snapshot_hash = ccf::crypto::Sha256Hash(serialised_snapshot);
-      evidence->put({snapshot_hash, snapshot_version});
-
-      auto* status = tx.rw<SnapshotStatusValue>(Tables::SNAPSHOT_STATUS);
+      // Hash the snapshot before opening the evidence transaction. The
+      // transaction captures its read version when its first handle is
+      // created, so a long computation between handle creations lets
+      // compaction, driven by concurrent snapshot generations writing these
+      // same tables, overtake that version.
+      const auto snapshot_hash = ccf::crypto::Sha256Hash(serialised_snapshot);
       const auto timestamp_ns =
         snapshot_status_timestamp_from_time_point(timestamp);
-      status->put({snapshot_version, timestamp_ns});
 
       ccf::ClaimsDigest cd;
-      // NOLINTNEXTLINE(performance-move-const-arg)
-      cd.set(std::move(snapshot_hash));
+      cd.set(ccf::crypto::Sha256Hash(snapshot_hash));
 
       ccf::crypto::Sha256Hash ws_digest;
       std::string commit_evidence;
@@ -277,17 +284,50 @@ namespace ccf
           commit_evidence = commit_evidence_;
         };
 
-      auto rc = tx.commit(cd, nullptr, capture_ws_digest_and_commit_evidence);
-      if (rc != ccf::kv::CommitResult::SUCCESS)
+      bool committed = false;
+      ccf::kv::Version evidence_version = ccf::kv::NoVersion;
+      const auto evidence_tx_completed =
+        ccf::retry_on_compacted_version_conflict(
+          fmt::format(
+            "Snapshot evidence transaction for seqno {}", snapshot_version),
+          [&] {
+            auto tx = store->create_tx();
+            tx.rw<SnapshotEvidence>(Tables::SNAPSHOT_EVIDENCE)
+              ->put({snapshot_hash, snapshot_version});
+            tx.rw<SnapshotStatusValue>(Tables::SNAPSHOT_STATUS)
+              ->put({snapshot_version, timestamp_ns});
+
+            const auto rc =
+              tx.commit(cd, capture_ws_digest_and_commit_evidence);
+            if (rc != ccf::kv::CommitResult::SUCCESS)
+            {
+              LOG_FAIL_FMT(
+                "Could not commit snapshot evidence for seqno {}: {}",
+                snapshot_version,
+                rc);
+              return;
+            }
+
+            committed = true;
+            evidence_version = tx.commit_version();
+          });
+      if (!evidence_tx_completed)
       {
         LOG_FAIL_FMT(
-          "Could not commit snapshot evidence for seqno {}: {}",
-          snapshot_version,
-          rc);
-        return;
+          "Could not commit snapshot evidence for seqno {} after repeated "
+          "compaction conflicts",
+          snapshot_version);
       }
 
-      auto evidence_version = tx.commit_version();
+      if (!evidence_tx_completed || !committed)
+      {
+        // Without evidence this snapshot can never be released, so drop it
+        // rather than let it count against max_pending_snapshots_count
+        // until the next rollback. A rollback may already have removed it.
+        std::lock_guard<ccf::ds::Mutex> guard(lock);
+        pending_snapshots.erase(generation);
+        return;
+      }
 
       // Hand the serialise outputs to the (later) persist action. No lock is
       // required: the per-generation OrderedTasks guarantees this action
@@ -310,17 +350,18 @@ namespace ccf
     void persist_snapshot_(
       ccf::kv::Version version,
       ::consensus::Index evidence_idx,
-      const std::vector<uint8_t>& cose_sig,
+      const CoseSignatureMap& cose_sigs,
       const std::vector<uint8_t>& tree,
       const std::shared_ptr<SnapshotSerialisation>& serialised)
     {
       auto serialised_receipt = build_and_serialise_receipt(
-        cose_sig,
+        cose_sigs,
+        IdentityType::CLASSICAL,
         tree,
         evidence_idx,
         serialised->write_set_digest,
         serialised->commit_evidence,
-        std::move(serialised->snapshot_digest));
+        serialised->snapshot_digest);
 
       // The snapshot bytes and receipt are written out to a single snapshot
       // file. This runs on a task thread (see PersistSnapshotAction).
@@ -365,7 +406,10 @@ namespace ccf
         if (
           snapshot_info.evidence_idx.has_value() &&
           idx > snapshot_info.evidence_idx.value() &&
-          snapshot_info.cose_sig.has_value() && snapshot_info.tree.has_value())
+          snapshot_info.cose_sigs.has_value() &&
+          snapshot_info.tree.has_value() &&
+          snapshot_info.receipt_sig_idx.has_value() &&
+          idx >= snapshot_info.receipt_sig_idx.value())
         {
           // Commit evidence is durable. Enqueue the persist action on this
           // generation's ordered task collection. OrderedTasks guarantees it
@@ -378,7 +422,7 @@ namespace ccf
               shared_from_this(),
               snapshot_info.version,
               snapshot_info.evidence_idx.value(),
-              std::move(snapshot_info.cose_sig.value()),
+              std::move(snapshot_info.cose_sigs.value()),
               std::move(snapshot_info.tree.value()),
               snapshot_info.serialised));
 
@@ -394,6 +438,13 @@ namespace ccf
     }
 
   public:
+    // After workers and snapshot tasks stop, break the Store/Snapshotter
+    // ownership cycle, including store hooks which retain this object.
+    void shutdown()
+    {
+      store.reset();
+    }
+
     Snapshotter(
       const std::string& snapshot_dir,
       std::shared_ptr<ccf::kv::Store>& store_,
@@ -415,7 +466,7 @@ namespace ccf
       // After public recovery, the first node should have restored all
       // snapshot indices in next_snapshot_indices so that snapshot
       // generation can continue at the correct interval
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       last_snapshot_idx = next_snapshot_indices.back().idx;
       last_snapshot_time = Clock::now();
@@ -423,13 +474,13 @@ namespace ccf
 
     void set_snapshot_generation(bool enabled)
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
       snapshot_generation_enabled = enabled;
     }
 
     void init_from_snapshot_status(const SnapshotStatus& status)
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       const auto timestamp = time_point_from_snapshot_status(status.timestamp);
       last_snapshot_idx = status.version;
@@ -475,7 +526,7 @@ namespace ccf
 
     bool should_schedule_snapshot(::consensus::Index threshold_idx) override
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
       return should_schedule_snapshot_unsafe(threshold_idx);
     }
 
@@ -483,7 +534,7 @@ namespace ccf
     {
       // Returns true if the committable idx will require the generation of a
       // snapshot, and thus a new ledger chunk
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       CCF_ASSERT_FMT(
         idx >= next_snapshot_indices.back().idx,
@@ -513,26 +564,29 @@ namespace ccf
       return false;
     }
 
-    void record_cose_signature(
-      ::consensus::Index idx, const std::vector<uint8_t>& cose_sig)
+    void record_cose_signatures(
+      ::consensus::Index idx, const CoseSignatureMap& cose_sigs)
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       for (auto& [_, pending_snapshot] : pending_snapshots)
       {
         if (
           pending_snapshot.evidence_idx.has_value() &&
           idx > pending_snapshot.evidence_idx.value() &&
-          !pending_snapshot.cose_sig.has_value())
+          !pending_snapshot.cose_sigs.has_value() &&
+          pending_snapshot.receipt_sig_idx.value_or(idx) == idx)
         {
           LOG_TRACE_FMT(
-            "Recording COSE signature at {} for snapshot {} with evidence at "
-            "{}",
+            "Recording {} COSE signature(s) at {} for snapshot {} with "
+            "evidence at {}",
+            cose_sigs.size(),
             idx,
             pending_snapshot.version,
             pending_snapshot.evidence_idx.value());
 
-          pending_snapshot.cose_sig = cose_sig;
+          pending_snapshot.cose_sigs = cose_sigs;
+          pending_snapshot.receipt_sig_idx = idx;
         }
       }
     }
@@ -540,14 +594,15 @@ namespace ccf
     void record_serialised_tree(
       ::consensus::Index idx, const std::vector<uint8_t>& tree)
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       for (auto& [_, pending_snapshot] : pending_snapshots)
       {
         if (
           pending_snapshot.evidence_idx.has_value() &&
           idx > pending_snapshot.evidence_idx.value() &&
-          !pending_snapshot.tree.has_value())
+          !pending_snapshot.tree.has_value() &&
+          pending_snapshot.receipt_sig_idx.value_or(idx) == idx)
         {
           LOG_TRACE_FMT(
             "Recording serialised tree at {} for snapshot {} with evidence at "
@@ -557,6 +612,7 @@ namespace ccf
             pending_snapshot.evidence_idx.value());
 
           pending_snapshot.tree = tree;
+          pending_snapshot.receipt_sig_idx = idx;
         }
       }
     }
@@ -564,7 +620,7 @@ namespace ccf
     void record_snapshot_evidence_idx(
       ::consensus::Index idx, const SnapshotHash& snapshot)
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       for (auto& [_, pending_snapshot] : pending_snapshots)
       {
@@ -584,7 +640,7 @@ namespace ccf
     // globally committed baseline aligned with replicated state.
     void record_snapshot_status(const SnapshotStatus& status)
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       const auto timestamp = time_point_from_snapshot_status(status.timestamp);
       last_snapshot_idx = status.version;
@@ -637,7 +693,7 @@ namespace ccf
       // that a snapshot was generated.
 
       ccf::kv::ScopedStoreMapsLock maps_lock(store);
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       // Prune all but one of the requested snapshots below idx and also take
       // the opportunity to release any pending snapshots which now have commit
@@ -695,7 +751,7 @@ namespace ccf
 
     void rollback(::consensus::Index idx) override
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       while (!next_snapshot_indices.empty() &&
              (next_snapshot_indices.back().idx > idx))
@@ -726,6 +782,33 @@ namespace ccf
         }
 
         pending_snapshots.erase(last_snapshot);
+      }
+
+      // Evidence transactions from different generations may commit out of
+      // generation order, so an older snapshot may still have rolled back
+      // evidence.
+      std::erase_if(pending_snapshots, [idx](const auto& entry) {
+        const auto& evidence_idx = entry.second.evidence_idx;
+        return evidence_idx.has_value() && evidence_idx.value() > idx;
+      });
+
+      // A remaining snapshot's evidence survives, but the signature its
+      // receipt was taken from may not. Discard that receipt material, so
+      // that it is recorded again from the next signature.
+      for (auto& [_, pending_snapshot] : pending_snapshots)
+      {
+        if (
+          pending_snapshot.receipt_sig_idx.has_value() &&
+          pending_snapshot.receipt_sig_idx.value() > idx)
+        {
+          LOG_TRACE_FMT(
+            "Discarding receipt from signature at {} for snapshot {}",
+            pending_snapshot.receipt_sig_idx.value(),
+            pending_snapshot.version);
+          pending_snapshot.cose_sigs.reset();
+          pending_snapshot.tree.reset();
+          pending_snapshot.receipt_sig_idx.reset();
+        }
       }
     }
   };

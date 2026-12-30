@@ -2,38 +2,40 @@
 // Licensed under the Apache 2.0 License.
 #pragma once
 
+#include "ccf/ds/locking.h"
 #include "ccf/endpoint_registry.h"
 #include "ccf/http_status.h"
 #include "ccf/node/node_configuration_interface.h"
 #include "ccf/node_context.h"
-#include "ccf/pal/locking.h"
 #include "ccf/rpc_exception.h"
 #include "ccf/service/node_info_network.h"
 #include "ccf/service/signed_req.h"
 #include "ccf/service/tables/jwt.h"
 #include "ccf/service/tables/nodes.h"
 #include "ccf/service/tables/service.h"
-#include "common/configuration.h"
-#include "enclave/rpc_handler.h"
 #include "forwarder.h"
 #include "http/http_jwt.h"
-#include "http/http_rpc_context.h"
 #include "kv/compacted_version_conflict.h"
 #include "kv/store.h"
 #include "node/endpoint_context_impl.h"
+#include "node/internal_tables_access.h"
 #include "node/node_configuration_subsystem.h"
-#include "service/internal_tables_access.h"
+#include "node/rpc/rpc_handler.h"
+#include "tasks/periodic_task_owner.h"
 
 #define FMT_HEADER_ONLY
 
 #include <atomic>
+#include <cstdint>
 #include <fmt/format.h>
 #include <utility>
 #include <vector>
 
 namespace ccf
 {
-  class RpcFrontend : public RpcHandler, public ForwardedRpcHandler
+  class RpcFrontend : public RpcHandler,
+                      public ForwardedRpcHandler,
+                      public ccf::tasks::PeriodicTaskOwner
   {
   protected:
     ccf::kv::Store& tables;
@@ -41,19 +43,35 @@ namespace ccf
     ccf::AbstractNodeContext& node_context;
 
   private:
-    ccf::pal::Mutex open_lock;
+    ccf::ds::Mutex open_lock;
     std::atomic<bool> is_open_{false};
 
     std::atomic<ccf::kv::Consensus*> consensus{nullptr};
     std::shared_ptr<AbstractForwarder> cmd_forwarder;
     std::atomic<ccf::kv::TxHistory*> history{nullptr};
 
-    size_t sig_tx_interval = 5000;
-    std::chrono::milliseconds sig_ms_interval = std::chrono::milliseconds(1000);
-    std::chrono::milliseconds ms_to_sig = std::chrono::milliseconds(1000);
+    // Looked up on first use. Requests are processed on several worker
+    // threads, so the pointer is cached in an atomic. The node context owns
+    // the subsystem for the lifetime of the node.
+    mutable std::atomic<NodeConfigurationInterface*>
+      node_configuration_subsystem{nullptr};
 
-    std::shared_ptr<NodeConfigurationInterface> node_configuration_subsystem =
-      nullptr;
+    NodeConfigurationInterface* get_node_configuration_subsystem() const
+    {
+      auto* subsystem =
+        node_configuration_subsystem.load(std::memory_order_acquire);
+      if (subsystem == nullptr)
+      {
+        subsystem =
+          node_context.get_subsystem<NodeConfigurationInterface>().get();
+        if (subsystem != nullptr)
+        {
+          node_configuration_subsystem.store(
+            subsystem, std::memory_order_release);
+        }
+      }
+      return subsystem;
+    }
 
     endpoints::EndpointDefinitionPtr find_endpoint(
       std::shared_ptr<ccf::RpcContextImpl> ctx, ccf::kv::CommittableTx& tx)
@@ -112,18 +130,14 @@ namespace ccf
       auto interface_id = ctx->get_session_context()->interface_id;
       if (interface_id)
       {
-        if (!node_configuration_subsystem)
+        auto* node_configuration = get_node_configuration_subsystem();
+        if (node_configuration == nullptr)
         {
-          node_configuration_subsystem =
-            node_context.get_subsystem<NodeConfigurationInterface>();
-          if (!node_configuration_subsystem)
-          {
-            ctx->set_response_status(HTTP_STATUS_INTERNAL_SERVER_ERROR);
-            return false;
-          }
+          ctx->set_response_status(HTTP_STATUS_INTERNAL_SERVER_ERROR);
+          return false;
         }
 
-        const auto& ncs = node_configuration_subsystem->get();
+        const auto& ncs = node_configuration->get();
 
         const auto& required_features = endpoint->required_operator_features;
         if (!required_features.empty())
@@ -153,7 +167,11 @@ namespace ccf
                 endpoint->full_uri_path,
                 required_feature,
                 *interface_id);
-              ctx->set_response_status(HTTP_STATUS_NOT_FOUND);
+              // Respond as find_endpoint() does for an unknown path
+              ctx->set_error(
+                HTTP_STATUS_NOT_FOUND,
+                ccf::errors::ResourceNotFound,
+                fmt::format("Unknown path: {}.", ctx->get_method()));
               return false;
             }
           }
@@ -166,8 +184,7 @@ namespace ccf
           bool ok = false;
           for (const auto& re : rit->second)
           {
-            std::smatch m;
-            if (std::regex_match(endpoint->full_uri_path, m, re))
+            if (std::regex_match(endpoint->full_uri_path, re))
             {
               ok = true;
               break;
@@ -181,7 +198,8 @@ namespace ccf
         }
         else
         {
-          auto icfg = ncs.node_config.network.rpc_interfaces.at(*interface_id);
+          const auto& icfg =
+            ncs.node_config.network.rpc_interfaces.at(*interface_id);
           if (
             icfg.endorsement.has_value() &&
             icfg.endorsement->authority == Authority::UNSECURED)
@@ -205,8 +223,12 @@ namespace ccf
       return true;
     }
 
+    // default_role is the role a NodeByRole resolver targets when its target
+    // does not name one, ie - the role of the redirections field (to_primary
+    // or to_backup) that the resolver was configured under
     std::optional<std::string> resolve_redirect_location(
       const RedirectionResolverConfig& resolver,
+      const std::string& default_role,
       ccf::kv::ReadOnlyTx& tx,
       const ccf::ListenInterfaceID& incoming_interface,
       ccf::kv::Consensus* current_consensus)
@@ -215,11 +237,18 @@ namespace ccf
       {
         case (RedirectionResolutionKind::NodeByRole):
         {
+          std::string role = default_role;
           const auto role_it = resolver.target.find("role");
-          const bool seeking_primary =
-            role_it == resolver.target.end() || role_it.value() == "primary";
-          const bool seeking_backup =
-            !seeking_primary && role_it.value() == "backup";
+          if (role_it != resolver.target.end())
+          {
+            if (!role_it->is_string())
+            {
+              return std::nullopt;
+            }
+            role = role_it->get<std::string>();
+          }
+          const bool seeking_primary = role == "primary";
+          const bool seeking_backup = role == "backup";
           if (!seeking_primary && !seeking_backup)
           {
             return std::nullopt;
@@ -320,7 +349,7 @@ namespace ccf
               ctx->get_session_context()->interface_id.value_or(
                 PRIMARY_RPC_INTERFACE);
             const auto location = resolve_redirect_location(
-              resolver, tx, listen_interface, current_consensus);
+              resolver, "primary", tx, listen_interface, current_consensus);
             if (location.has_value())
             {
               ctx->set_response_header(
@@ -355,7 +384,7 @@ namespace ccf
               ctx->get_session_context()->interface_id.value_or(
                 PRIMARY_RPC_INTERFACE);
             const auto location = resolve_redirect_location(
-              resolver, tx, listen_interface, current_consensus);
+              resolver, "backup", tx, listen_interface, current_consensus);
             if (location.has_value())
             {
               ctx->set_response_header(
@@ -388,18 +417,14 @@ namespace ccf
     std::optional<ccf::NodeInfoNetwork_v2::NetInterface::Redirections>
     get_redirections_config(const ccf::ListenInterfaceID& incoming_interface)
     {
-      if (!node_configuration_subsystem)
+      auto* node_configuration = get_node_configuration_subsystem();
+      if (node_configuration == nullptr)
       {
-        node_configuration_subsystem =
-          node_context.get_subsystem<NodeConfigurationInterface>();
-        if (!node_configuration_subsystem)
-        {
-          LOG_FAIL_FMT("Unable to access NodeConfigurationSubsystem");
-          return std::nullopt;
-        }
+        LOG_FAIL_FMT("Unable to access NodeConfigurationSubsystem");
+        return std::nullopt;
       }
 
-      const auto& node_config_state = node_configuration_subsystem->get();
+      const auto& node_config_state = node_configuration->get();
       const auto& interfaces =
         node_config_state.node_config.network.rpc_interfaces;
       const auto interface_it = interfaces.find(incoming_interface);
@@ -507,9 +532,10 @@ namespace ccf
       auto r = std::chrono::milliseconds(3'000);
 
       auto interface_id = ctx->get_session_context()->interface_id;
-      if (interface_id.has_value())
+      auto* node_configuration = get_node_configuration_subsystem();
+      if (interface_id.has_value() && node_configuration != nullptr)
       {
-        const auto& ncs = node_configuration_subsystem->get();
+        const auto& ncs = node_configuration->get();
         auto rit = ncs.node_config.network.rpc_interfaces.find(*interface_id);
         if (rit != ncs.node_config.network.rpc_interfaces.end())
         {
@@ -701,7 +727,212 @@ namespace ccf
       }
     }
 
-    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+    bool check_backpressure(
+      const std::shared_ptr<ccf::RpcContextImpl>& ctx,
+      ccf::kv::Consensus* current_consensus)
+    {
+      if (current_consensus != nullptr)
+      {
+        if (
+          endpoints.apply_uncommitted_tx_backpressure() &&
+          current_consensus->should_apply_backpressure())
+        {
+          ctx->set_error(
+            HTTP_STATUS_SERVICE_UNAVAILABLE,
+            ccf::errors::TooManyPendingTransactions,
+            "Too many transactions pending commit on the service.");
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    bool redirect_or_forward(
+      ccf::kv::ReadOnlyTx& tx,
+      const std::shared_ptr<ccf::RpcContextImpl>& ctx,
+      const endpoints::EndpointDefinitionPtr& endpoint,
+      std::optional<ccf::NodeInfoNetwork_v2::NetInterface::Redirections>&
+        redirections,
+      ccf::kv::Consensus* current_consensus)
+    {
+      // If there's no interface ID, this is already forwarded or otherwise
+      // special - don't try to redirect it
+      if (ctx->get_session_context()->interface_id.has_value())
+      {
+        redirections = get_redirections_config(
+          // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+          *ctx->get_session_context()->interface_id);
+      }
+
+      // If a redirections config was specified, then redirections are used
+      // and no forwarding is done
+      if (redirections.has_value())
+      {
+        if (check_redirect(tx, ctx, endpoint, *redirections, current_consensus))
+        {
+          return true;
+        }
+      }
+      else
+      {
+        bool is_primary =
+          current_consensus == nullptr || current_consensus->can_replicate();
+        const bool forwardable = current_consensus != nullptr;
+
+        if (!is_primary && forwardable)
+        {
+          switch (endpoint->properties.forwarding_required)
+          {
+            case endpoints::ForwardingRequired::Never:
+            {
+              break;
+            }
+
+            case endpoints::ForwardingRequired::Sometimes:
+            {
+              if (ctx->get_session_context()->is_forwarding)
+              {
+                forward(ctx, tx, endpoint, current_consensus);
+                return true;
+              }
+              break;
+            }
+
+            case endpoints::ForwardingRequired::Always:
+            {
+              forward(ctx, tx, endpoint, current_consensus);
+              return true;
+            }
+          }
+        }
+      }
+
+      return false;
+    }
+
+    enum class CommitAction : uint8_t
+    {
+      Done,
+      Retry
+    };
+
+    CommitAction commit_transaction(
+      const std::shared_ptr<ccf::RpcContextImpl>& ctx,
+      const endpoints::EndpointDefinitionPtr& endpoint,
+      ccf::EndpointContextImpl& args,
+      ccf::kv::Consensus* current_consensus,
+      ccf::kv::TxHistory* current_history)
+    {
+      // args owns a valid Tx relating to a non-pending response, which
+      // should be applied
+      ccf::kv::CommittableTx& tx = *args.owned_tx;
+
+      // Only capture write set digest and commit evidence if the
+      // handler has set a consensus committed callback that may need
+      // them for receipt construction. Avoids unnecessary hashing
+      // on the common path.
+      ccf::crypto::Sha256Hash captured_ws_digest;
+      std::string captured_commit_evidence;
+      ccf::kv::CommittableTx::WriteSetObserver ws_observer = nullptr;
+      ccf::endpoints::ConsensusCommittedEndpointFunction committed_func =
+        ctx->consensus_committed_func;
+      if (committed_func != nullptr)
+      {
+        ws_observer = [&captured_ws_digest, &captured_commit_evidence](
+                        const ccf::crypto::Sha256Hash& ws_digest,
+                        const std::string& ce) {
+          captured_ws_digest = ws_digest;
+          captured_commit_evidence = ce;
+        };
+      }
+
+      ccf::kv::CommitResult result = tx.commit(ctx->claims, ws_observer);
+
+      switch (result)
+      {
+        case ccf::kv::CommitResult::SUCCESS:
+        {
+          auto tx_id_opt = tx.get_txid();
+          if (tx_id_opt.has_value() && current_consensus != nullptr)
+          {
+            ccf::TxID tx_id = tx_id_opt.value();
+
+            try
+            {
+              // Only transactions that acquired one or more map handles
+              // have a TxID, while others (e.g. unauthenticated commands)
+              // don't. Also, only report a TxID if the consensus is set, as
+              // the consensus is required to verify that a TxID is valid.
+              endpoints.execute_endpoint_locally_committed(
+                endpoint, args, tx_id);
+            }
+            catch (const std::exception& e)
+            {
+              // run default handler to set transaction id in header
+              ctx->clear_response_headers();
+              ccf::endpoints::default_locally_committed_func(args, tx_id);
+              ctx->set_error(
+                HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                ccf::errors::InternalError,
+                fmt::format(
+                  "Failed to execute local commit handler func: {}", e.what()));
+            }
+            catch (...)
+            {
+              // run default handler to set transaction id in header
+              ctx->clear_response_headers();
+              ccf::endpoints::default_locally_committed_func(args, tx_id);
+              ctx->set_error(
+                HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                ccf::errors::InternalError,
+                "Failed to execute local commit handler func");
+            }
+
+            {
+              if (committed_func != nullptr)
+              {
+                ctx->respond_on_commit =
+                  ccf::RpcContextImpl::RespondOnCommitInfo{
+                    tx_id,
+                    committed_func,
+                    std::move(captured_ws_digest),
+                    std::move(captured_commit_evidence),
+                    ctx->claims};
+              }
+            }
+          }
+
+          if (
+            current_consensus != nullptr &&
+            current_consensus->can_replicate() && current_history != nullptr)
+          {
+            current_history->try_emit_signature();
+          }
+
+          return CommitAction::Done;
+        }
+
+        case ccf::kv::CommitResult::FAIL_CONFLICT:
+        {
+          break;
+        }
+
+        case ccf::kv::CommitResult::FAIL_NO_REPLICATE:
+        {
+          ctx->clear_response_headers();
+          ctx->set_error(
+            HTTP_STATUS_SERVICE_UNAVAILABLE,
+            ccf::errors::TransactionReplicationFailed,
+            "Transaction failed to replicate.");
+
+          return CommitAction::Done;
+        }
+      }
+
+      return CommitAction::Retry;
+    }
+
     void process_command_inner(
       std::shared_ptr<ccf::RpcContextImpl> ctx,
       endpoints::EndpointDefinitionPtr& endpoint,
@@ -730,18 +961,9 @@ namespace ccf
         auto* current_consensus = consensus.load(std::memory_order_acquire);
         auto* current_history = history.load(std::memory_order_acquire);
 
-        if (current_consensus != nullptr)
+        if (!check_backpressure(ctx, current_consensus))
         {
-          if (
-            endpoints.apply_uncommitted_tx_backpressure() &&
-            current_consensus->is_at_max_capacity())
-          {
-            ctx->set_error(
-              HTTP_STATUS_SERVICE_UNAVAILABLE,
-              ccf::errors::TooManyPendingTransactions,
-              "Too many transactions pending commit on the service.");
-            return;
-          }
+          return;
         }
 
         std::unique_ptr<ccf::kv::CommittableTx> tx_p = tables.create_tx_ptr();
@@ -756,14 +978,14 @@ namespace ccf
 
         ++attempts;
 
-        endpoint = find_endpoint(ctx, *tx_p);
-        if (endpoint == nullptr)
-        {
-          return;
-        }
-
         try
         {
+          endpoint = find_endpoint(ctx, *tx_p);
+          if (endpoint == nullptr)
+          {
+            return;
+          }
+
           if (!check_uri_allowed(ctx, endpoint))
           {
             return;
@@ -772,57 +994,10 @@ namespace ccf
           std::optional<ccf::NodeInfoNetwork_v2::NetInterface::Redirections>
             redirections = std::nullopt;
 
-          // If there's no interface ID, this is already forwarded or otherwise
-          // special - don't try to redirect it
-          if (ctx->get_session_context()->interface_id.has_value())
+          if (redirect_or_forward(
+                *tx_p, ctx, endpoint, redirections, current_consensus))
           {
-            redirections = get_redirections_config(
-              // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-              *ctx->get_session_context()->interface_id);
-          }
-
-          // If a redirections config was specified, then redirections are used
-          // and no forwarding is done
-          if (redirections.has_value())
-          {
-            if (check_redirect(
-                  *tx_p, ctx, endpoint, *redirections, current_consensus))
-            {
-              return;
-            }
-          }
-          else
-          {
-            bool is_primary = current_consensus == nullptr ||
-              current_consensus->can_replicate();
-            const bool forwardable = current_consensus != nullptr;
-
-            if (!is_primary && forwardable)
-            {
-              switch (endpoint->properties.forwarding_required)
-              {
-                case endpoints::ForwardingRequired::Never:
-                {
-                  break;
-                }
-
-                case endpoints::ForwardingRequired::Sometimes:
-                {
-                  if (ctx->get_session_context()->is_forwarding)
-                  {
-                    forward(ctx, *tx_p, endpoint, current_consensus);
-                    return;
-                  }
-                  break;
-                }
-
-                case endpoints::ForwardingRequired::Always:
-                {
-                  forward(ctx, *tx_p, endpoint, current_consensus);
-                  return;
-                }
-              }
-            }
+            return;
           }
 
           std::unique_ptr<AuthnIdentity> identity =
@@ -877,113 +1052,12 @@ namespace ccf
               "Illegal endpoint implementation");
             return;
           }
-          // else args owns a valid Tx relating to a non-pending response, which
-          // should be applied
-          ccf::kv::CommittableTx& tx = *args.owned_tx;
-
-          // Only capture write set digest and commit evidence if the
-          // handler has set a consensus committed callback that may need
-          // them for receipt construction. Avoids unnecessary hashing
-          // on the common path.
-          ccf::crypto::Sha256Hash captured_ws_digest;
-          std::string captured_commit_evidence;
-          ccf::kv::CommittableTx::WriteSetObserver ws_observer = nullptr;
-          ccf::endpoints::ConsensusCommittedEndpointFunction committed_func =
-            ctx->consensus_committed_func;
-          if (committed_func != nullptr)
+          if (
+            commit_transaction(
+              ctx, endpoint, args, current_consensus, current_history) ==
+            CommitAction::Done)
           {
-            ws_observer = [&captured_ws_digest, &captured_commit_evidence](
-                            const ccf::crypto::Sha256Hash& ws_digest,
-                            const std::string& ce) {
-              captured_ws_digest = ws_digest;
-              captured_commit_evidence = ce;
-            };
-          }
-
-          ccf::kv::CommitResult result =
-            tx.commit(ctx->claims, nullptr, ws_observer);
-
-          switch (result)
-          {
-            case ccf::kv::CommitResult::SUCCESS:
-            {
-              auto tx_id_opt = tx.get_txid();
-              if (tx_id_opt.has_value() && current_consensus != nullptr)
-              {
-                ccf::TxID tx_id = tx_id_opt.value();
-
-                try
-                {
-                  // Only transactions that acquired one or more map handles
-                  // have a TxID, while others (e.g. unauthenticated commands)
-                  // don't. Also, only report a TxID if the consensus is set, as
-                  // the consensus is required to verify that a TxID is valid.
-                  endpoints.execute_endpoint_locally_committed(
-                    endpoint, args, tx_id);
-                }
-                catch (const std::exception& e)
-                {
-                  // run default handler to set transaction id in header
-                  ctx->clear_response_headers();
-                  ccf::endpoints::default_locally_committed_func(args, tx_id);
-                  ctx->set_error(
-                    HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                    ccf::errors::InternalError,
-                    fmt::format(
-                      "Failed to execute local commit handler func: {}",
-                      e.what()));
-                }
-                catch (...)
-                {
-                  // run default handler to set transaction id in header
-                  ctx->clear_response_headers();
-                  ccf::endpoints::default_locally_committed_func(args, tx_id);
-                  ctx->set_error(
-                    HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                    ccf::errors::InternalError,
-                    "Failed to execute local commit handler func");
-                }
-
-                {
-                  if (committed_func != nullptr)
-                  {
-                    ctx->respond_on_commit =
-                      ccf::RpcContextImpl::RespondOnCommitInfo{
-                        tx_id,
-                        committed_func,
-                        std::move(captured_ws_digest),
-                        std::move(captured_commit_evidence),
-                        ctx->claims};
-                  }
-                }
-              }
-
-              if (
-                current_consensus != nullptr &&
-                current_consensus->can_replicate() &&
-                current_history != nullptr)
-              {
-                current_history->try_emit_signature();
-              }
-
-              return;
-            }
-
-            case ccf::kv::CommitResult::FAIL_CONFLICT:
-            {
-              break;
-            }
-
-            case ccf::kv::CommitResult::FAIL_NO_REPLICATE:
-            {
-              ctx->clear_response_headers();
-              ctx->set_error(
-                HTTP_STATUS_SERVICE_UNAVAILABLE,
-                ccf::errors::TransactionReplicationFailed,
-                "Transaction failed to replicate.");
-
-              return;
-            }
+            return;
           }
         }
         catch (const ccf::kv::CompactedVersionConflict& e)
@@ -1036,6 +1110,8 @@ namespace ccf
           // Better to abort.
           LOG_DEBUG_FMT("Failed to serialise: {}", e.what());
           LOG_FATAL_FMT("Failed to serialise");
+          ccf::logger::write_fatal_diagnostic(
+            "Failed to serialise committed transaction");
           abort();
         }
         catch (const std::exception& e)
@@ -1073,14 +1149,6 @@ namespace ccf
       node_context(node_context_)
     {}
 
-    void set_sig_intervals(
-      size_t sig_tx_interval_, size_t sig_ms_interval_) override
-    {
-      sig_tx_interval = sig_tx_interval_;
-      sig_ms_interval = std::chrono::milliseconds(sig_ms_interval_);
-      ms_to_sig = sig_ms_interval;
-    }
-
     void set_cmd_forwarder(
       std::shared_ptr<AbstractForwarder> cmd_forwarder_) override
     {
@@ -1089,7 +1157,7 @@ namespace ccf
 
     void open() override
     {
-      std::lock_guard<ccf::pal::Mutex> mguard(open_lock);
+      std::lock_guard<ccf::ds::Mutex> mguard(open_lock);
       if (!is_open_.load(std::memory_order_relaxed))
       {
         LOG_INFO_FMT("Opening frontend");
@@ -1175,6 +1243,17 @@ namespace ccf
       {
         endpoints.tick(elapsed);
       }
+    }
+
+    void start_periodic_tick(
+      ccf::tasks::JobBoard& job_board,
+      std::chrono::milliseconds period) override
+    {
+      schedule_periodic_task(
+        job_board,
+        period,
+        [this](std::chrono::milliseconds elapsed) { tick(elapsed); },
+        "RPC frontend tick");
     }
   };
 }

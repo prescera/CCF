@@ -1,11 +1,281 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the Apache 2.0 License.
+#include "host/json_schema.h"
+
 #include "ccf/ds/json.h"
+#include "ccf/node/configuration.h"
+#include "host/config_schema.h"
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <algorithm>
+#include <cmath>
 #include <doctest/doctest.h>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <vector>
+
+TEST_CASE("Valijson nested property names")
+{
+  const auto schema = nlohmann::json::parse(R"({
+    "properties": {
+      "nested": {
+        "type": "object",
+        "propertyNames": {"maxLength": 3}
+      }
+    }
+  })");
+  CHECK_FALSE(
+    json::validate_json({{"nested", {{"abc", 1}}}}, schema).has_value());
+  CHECK(json::validate_json({{"nested", {{"abcd", 1}}}}, schema).has_value());
+}
+
+TEST_CASE("Valijson string formats")
+{
+  struct FormatCase
+  {
+    std::string format;
+    std::vector<std::string> valid;
+    std::vector<std::string> invalid;
+  };
+
+  const std::vector<FormatCase> cases = {
+    {"json-pointer", {"", "/a~0b/c~1d"}, {"a", "/a~", "/a~2"}},
+    {"relative-json-pointer", {"0#", "1/a~1b"}, {"01/a", "-1/a", "1/a~2"}},
+    {"ipv6",
+     {"::ffff:192.0.2.1", "2001:db8::1"},
+     {"::ffff:192.00.2.1", "::ffff:192.0.2.01"}},
+    {"date",
+     {"0001-01-01", "2024-02-29"},
+     {"1-01-01", "10000-01-01", "2023-02-29"}},
+    {"date-time",
+     {"0001-01-01T00:00:00Z", "2024-02-29T23:59:59Z"},
+     {"1-01-01T00:00:00Z", "10000-01-01T00:00:00Z", "2023-02-29T00:00:00Z"}}};
+
+  for (const auto& test : cases)
+  {
+    INFO(test.format);
+    const nlohmann::json schema_json = {
+      {"type", "string"}, {"format", test.format}};
+    valijson::Schema schema;
+    valijson::SchemaParser parser;
+    parser.populateSchema(
+      valijson::adapters::NlohmannJsonAdapter(schema_json), schema);
+    valijson::Validator validator;
+    for (const auto& value : test.valid)
+    {
+      INFO(value);
+      CHECK_FALSE(json::validate_json(value, schema_json).has_value());
+      const nlohmann::json target = value;
+      CHECK(validator.validate(
+        schema, valijson::adapters::NlohmannJsonAdapter(target), nullptr));
+    }
+    for (const auto& value : test.invalid)
+    {
+      INFO(value);
+      CHECK(json::validate_json(value, schema_json).has_value());
+      const nlohmann::json target = value;
+      CHECK_FALSE(validator.validate(
+        schema, valijson::adapters::NlohmannJsonAdapter(target), nullptr));
+    }
+  }
+}
+
+TEST_CASE("Valijson floating point integer conversion bounds")
+{
+  const double upper_bound =
+    -static_cast<double>(std::numeric_limits<int64_t>::min());
+  const nlohmann::json outside = upper_bound;
+  const valijson::adapters::NlohmannJsonAdapter outside_adapter(outside);
+  int64_t result = 42;
+  CHECK_FALSE(outside_adapter.asInteger(result));
+  CHECK(result == 42);
+
+  const nlohmann::json lower = -upper_bound;
+  CHECK(valijson::adapters::NlohmannJsonAdapter(lower).asInteger(result));
+  CHECK(result == std::numeric_limits<int64_t>::min());
+
+  const nlohmann::json inside = std::nextafter(upper_bound, 0.0);
+  CHECK(valijson::adapters::NlohmannJsonAdapter(inside).asInteger(result));
+  CHECK(result == static_cast<int64_t>(inside.get<double>()));
+}
+
+TEST_CASE("Valijson regex format")
+{
+  const nlohmann::json schema = {{"type", "string"}, {"format", "regex"}};
+  CHECK_FALSE(json::validate_json("^a+$", schema).has_value());
+#if defined(VALIJSON_USE_EXCEPTIONS) && VALIJSON_USE_EXCEPTIONS
+  CHECK(json::validate_json("[", schema).has_value());
+#else
+  CHECK_FALSE(json::validate_json("[", schema).has_value());
+#endif
+}
+
+TEST_CASE("host configuration unsigned integer bounds")
+{
+  using Json = nlohmann::json;
+  const auto schema = Json::parse(host::host_config_schema);
+  const auto base_config = Json::parse(R"({
+    "network": {
+      "node_to_node_interface": {"bind_address": "127.0.0.1:8081"},
+      "rpc_interfaces": {
+        "primary": {"bind_address": "127.0.0.1:8080"}
+      }
+    },
+    "command": {
+      "type": "Start",
+      "start": {"constitution_files": [], "members": []}
+    }
+  })");
+  const std::vector<std::string> paths = {
+    "/network/rpc_interfaces/primary/max_open_sessions_soft",
+    "/network/rpc_interfaces/primary/max_open_sessions_hard",
+    "/network/rpc_interfaces/primary/http_configuration/max_headers_count",
+    "/network/rpc_interfaces/primary/forwarding_timeout_ms",
+    "/attestation/snp_endorsements_servers/0/max_retries_count",
+    "/snapshots/min_tx_count",
+    "/files_cleanup/max_committed_ledger_chunks",
+    "/consensus/max_uncommitted_tx_count"};
+
+  REQUIRE_FALSE(json::validate_json(base_config, schema).has_value());
+  for (const auto& path : paths)
+  {
+    INFO(path);
+    const Json::json_pointer pointer(path);
+    for (const auto& value : std::vector<Json>{-1, -1.0, -0.5})
+    {
+      INFO(value);
+      auto config = base_config;
+      config[pointer] = value;
+      CHECK(json::validate_json(config, schema).has_value());
+    }
+    for (const auto& value : std::vector<Json>{0, 1})
+    {
+      INFO(value);
+      auto config = base_config;
+      config[pointer] = value;
+      REQUIRE_FALSE(json::validate_json(config, schema).has_value());
+      const Json parsed_config = config.get<ccf::CCFConfig>();
+      CHECK(parsed_config.at(pointer) == value);
+    }
+  }
+
+  const Json::json_pointer header_count(
+    "/network/rpc_interfaces/primary/http_configuration/max_headers_count");
+  const auto maximum = std::numeric_limits<uint32_t>::max();
+  auto config = base_config;
+  config[header_count] = maximum;
+  REQUIRE_FALSE(json::validate_json(config, schema).has_value());
+  const auto parsed_config = config.get<ccf::CCFConfig>();
+  CHECK(
+    parsed_config.network.rpc_interfaces.at("primary")
+      .http_configuration->max_headers_count == maximum);
+
+  for (const auto& value : std::vector<Json>{
+         uint64_t{maximum} + 1, static_cast<double>(maximum) + 1})
+  {
+    INFO(value);
+    config[header_count] = value;
+    CHECK(json::validate_json(config, schema).has_value());
+  }
+}
+
+TEST_CASE("host configuration node-to-node TLS metadata")
+{
+  using Json = nlohmann::json;
+  const auto schema = Json::parse(host::host_config_schema);
+  auto config = Json::parse(R"({
+    "network": {
+      "node_to_node_interface": {"bind_address": "127.0.0.1:8081"},
+      "rpc_interfaces": {}
+    },
+    "command": {
+      "type": "Start",
+      "start": {"constitution_files": [], "members": []}
+    }
+  })");
+  auto& endpoint = config["network"]["node_to_node_tls_interface"];
+  endpoint = {{"bind_address", "localhost:8082"}};
+  REQUIRE_FALSE(json::validate_json(config, schema).has_value());
+  endpoint["published_address"] = "peer.example:8082";
+  REQUIRE_FALSE(json::validate_json(config, schema).has_value());
+
+  endpoint.erase("bind_address");
+  CHECK(json::validate_json(config, schema).has_value());
+}
+
+TEST_CASE("host configuration integer validation")
+{
+  const auto config_schema = nlohmann::json::parse(host::host_config_schema);
+  const auto& schema = config_schema.at("properties").at("worker_threads");
+
+  for (const auto& value :
+       std::vector<nlohmann::json>{0, 1, 65533, 0.0, 1.0, 65533.0})
+  {
+    INFO(value);
+    CHECK_FALSE(json::validate_json(value, schema).has_value());
+  }
+
+  for (const auto& value : std::vector<nlohmann::json>{
+         -1, -1.0, 1.5, 65534, 65534.0, 1e20, "1", true, nullptr})
+  {
+    INFO(value);
+    CHECK(json::validate_json(value, schema).has_value());
+  }
+}
+
+TEST_CASE("host configuration references and error paths")
+{
+  const auto schema = nlohmann::json::parse(host::host_config_schema);
+  auto config = nlohmann::json::parse(R"({
+    "network": {
+      "node_to_node_interface": {"bind_address": "127.0.0.1:8081"},
+      "rpc_interfaces": {
+        "primary": {
+          "bind_address": "127.0.0.1:8080",
+          "redirections": {
+            "to_primary": {
+              "kind": "NodeByRole",
+              "target": {"role": "primary"}
+            },
+            "to_backup": {
+              "kind": "StaticAddress",
+              "target": {"address": "127.0.0.1:8082"}
+            }
+          }
+        }
+      }
+    },
+    "command": {
+      "type": "Start",
+      "start": {"constitution_files": [], "members": []}
+    }
+  })");
+  REQUIRE_FALSE(json::validate_json(config, schema).has_value());
+
+  auto& rpc = config["network"]["rpc_interfaces"]["primary"];
+  std::string expected_path =
+    R"(<root>["network"]["rpc_interfaces"]["primary"])";
+  SUBCASE("first reference")
+  {
+    rpc["redirections"]["to_primary"]["target"]["role"] = "not-a-role";
+    expected_path += R"(["redirections"]["to_primary"]["target"]["role"])";
+  }
+  SUBCASE("second reference")
+  {
+    rpc["redirections"]["to_backup"]["target"]["address"] = 42;
+    expected_path += R"(["redirections"]["to_backup"]["target"]["address"])";
+  }
+  SUBCASE("array item")
+  {
+    rpc["accepted_endpoints"] = nlohmann::json::array({"^/app/", 42});
+    expected_path += R"(["accepted_endpoints"][1])";
+  }
+
+  const auto error = json::validate_json(config, schema);
+  REQUIRE(error.has_value());
+  INFO(*error);
+  CHECK(error->find("context: " + expected_path) != std::string::npos);
+}
 
 struct Bar
 {
@@ -13,6 +283,7 @@ struct Bar
   std::string b = {};
   size_t c = {};
 };
+
 DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(Bar);
 DECLARE_JSON_REQUIRED_FIELDS(Bar, a);
 DECLARE_JSON_OPTIONAL_FIELDS(Bar, b, c);
@@ -39,10 +310,31 @@ TEST_CASE("basic macro parser generation")
   REQUIRE(bar_1.c == j["c"]);
 }
 
+TEST_CASE("parse errors do not include field values")
+{
+  {
+    nlohmann::json j;
+    j["b"] = "SECRET_VALUE";
+    j["c"] = 12345;
+
+    REQUIRE_THROWS_WITH_AS(
+      j.get<Bar>(),
+      "Missing required field 'a' in object",
+      ccf::JsonParseError);
+  }
+
+  {
+    const nlohmann::json j = "SECRET_VALUE";
+    REQUIRE_THROWS_WITH_AS(
+      j.get<Bar>(), "Expected object", ccf::JsonParseError);
+  }
+}
+
 struct Biz : public Bar
 {
   size_t f = {};
 };
+
 DECLARE_JSON_TYPE_WITH_BASE(Biz, Bar);
 DECLARE_JSON_REQUIRED_FIELDS(Biz, f);
 
@@ -51,6 +343,7 @@ struct Baz : public Bar
   size_t d = {};
   size_t e = {};
 };
+
 DECLARE_JSON_TYPE_WITH_BASE_AND_OPTIONAL_FIELDS(Baz, Bar);
 DECLARE_JSON_REQUIRED_FIELDS(Baz, d);
 DECLARE_JSON_OPTIONAL_FIELDS(Baz, e);
@@ -107,6 +400,7 @@ struct Foo
   std::vector<std::string> vec_s = {};
   size_t ignored;
 };
+
 DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(Foo);
 DECLARE_JSON_REQUIRED_FIELDS(Foo, n_0, i_0, i64_0, s_0);
 DECLARE_JSON_OPTIONAL_FIELDS(Foo, n_1, s_1, opt, vec_s);
@@ -172,6 +466,50 @@ TEST_CASE("schema generation")
   }
 }
 
+// Some struct fields are always present in the serialised JSON (ie - they
+// are required), but are std::optional<T> in C++, and may be serialised as a
+// JSON null. For instance, a node's consensus does not always know its
+// current primary. This must be reflected in the produced schema, which
+// should mark such fields as nullable rather than simply describing the
+// inner (non-optional) type.
+struct RequiredOptional
+{
+  std::optional<size_t> maybe_present = std::nullopt;
+};
+
+DECLARE_JSON_TYPE(RequiredOptional);
+DECLARE_JSON_REQUIRED_FIELDS(RequiredOptional, maybe_present);
+
+TEST_CASE("schema generation for required optional field")
+{
+  const auto schema =
+    ccf::ds::json::build_schema<RequiredOptional>("RequiredOptional");
+
+  const auto required_it = schema.find("required");
+  REQUIRE(required_it != schema.end());
+  REQUIRE(required_it->size() == 1);
+  REQUIRE((*required_it)[0] == "maybe_present");
+
+  const auto& property = schema.at("properties").at("maybe_present");
+  REQUIRE(property.at("type") == "integer");
+  REQUIRE(property.at("nullable") == true);
+
+  // A JSON null is accepted for this required-but-nullable field
+  auto j = nlohmann::json::object();
+  j["maybe_present"] = nullptr;
+  const RequiredOptional parsed = j;
+  REQUIRE(!parsed.maybe_present.has_value());
+
+  // As is a concrete value
+  j["maybe_present"] = 7;
+  const RequiredOptional parsed_value = j;
+  REQUIRE(parsed_value.maybe_present == 7);
+
+  // But the field must still be present
+  auto j_missing = nlohmann::json::object();
+  REQUIRE_THROWS_AS(j_missing.get<RequiredOptional>(), ccf::JsonParseError);
+}
+
 TEST_CASE_TEMPLATE("schema types, integer", T, size_t, ssize_t)
 {
   std::map<T, std::string> m;
@@ -224,6 +562,7 @@ namespace custom
         size_t a;
         int b;
       };
+
       DECLARE_JSON_TYPE(Y);
       DECLARE_JSON_REQUIRED_FIELDS(Y, a, b);
     }
@@ -245,6 +584,7 @@ struct Nest0
 {
   size_t n = {};
 };
+
 DECLARE_JSON_TYPE(Nest0);
 DECLARE_JSON_REQUIRED_FIELDS(Nest0, n);
 
@@ -258,6 +598,7 @@ struct Nest1
   Nest0 a = {};
   Nest0 b = {};
 };
+
 DECLARE_JSON_TYPE(Nest1);
 DECLARE_JSON_REQUIRED_FIELDS(Nest1, a, b);
 
@@ -271,6 +612,7 @@ struct Nest2
   Nest1 x;
   std::vector<Nest1> xs;
 };
+
 DECLARE_JSON_TYPE(Nest2);
 DECLARE_JSON_REQUIRED_FIELDS(Nest2, x, xs);
 
@@ -283,6 +625,7 @@ struct Nest3
 {
   Nest2 v;
 };
+
 DECLARE_JSON_TYPE(Nest3);
 DECLARE_JSON_REQUIRED_FIELDS(Nest3, v);
 
@@ -389,6 +732,14 @@ DECLARE_JSON_ENUM(
 DECLARE_JSON_TYPE(EnumStruct);
 DECLARE_JSON_REQUIRED_FIELDS(EnumStruct, se);
 
+struct RequiredOptionalEnum
+{
+  std::optional<EnumStruct::SampleEnum> maybe_enum = std::nullopt;
+};
+
+DECLARE_JSON_TYPE(RequiredOptionalEnum);
+DECLARE_JSON_REQUIRED_FIELDS(RequiredOptionalEnum, maybe_enum);
+
 TEST_CASE("enum")
 {
   {
@@ -404,6 +755,17 @@ TEST_CASE("enum")
 
     const nlohmann::json expected{"one", "two", "three"};
     REQUIRE(schema["properties"]["se"]["enum"] == expected);
+  }
+
+  {
+    INFO("Required optional enum schema generation");
+    const auto schema =
+      ccf::ds::json::build_schema<RequiredOptionalEnum>("RequiredOptionalEnum");
+    const auto& property = schema["properties"]["maybe_enum"];
+
+    REQUIRE(property["nullable"] == true);
+    const nlohmann::json expected{"one", "two", "three", nullptr};
+    REQUIRE(property["enum"] == expected);
   }
 
   {
@@ -472,11 +834,14 @@ struct Stringable
 {
   std::string s;
   Stringable() = default;
+
   Stringable(const std::string& s_) : s(s_) {}
+
   operator std::string() const
   {
     return s;
   }
+
   bool operator<(const Stringable& other) const
   {
     return s < other.s;
@@ -539,6 +904,7 @@ namespace examples
   {
     int a, b;
   };
+
   DECLARE_JSON_TYPE(X);
   DECLARE_JSON_REQUIRED_FIELDS(X, a, b);
 
@@ -547,6 +913,7 @@ namespace examples
     bool c;
     std::string d;
   };
+
   DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(Y);
   DECLARE_JSON_REQUIRED_FIELDS(Y, c);
   DECLARE_JSON_OPTIONAL_FIELDS(Y, d);
@@ -555,6 +922,7 @@ namespace examples
   {
     int m;
   };
+
   DECLARE_JSON_TYPE_WITH_BASE(X_A, X);
   DECLARE_JSON_REQUIRED_FIELDS(X_A, m);
 
@@ -562,6 +930,7 @@ namespace examples
   {
     int n;
   };
+
   DECLARE_JSON_TYPE_WITH_BASE_AND_OPTIONAL_FIELDS(X_B, X);
   DECLARE_JSON_REQUIRED_FIELDS(X_B);
   DECLARE_JSON_OPTIONAL_FIELDS(X_B, n);
@@ -579,6 +948,7 @@ namespace renamed
     size_t b;
     size_t c;
   };
+
   DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(Foo);
   DECLARE_JSON_REQUIRED_FIELDS_WITH_RENAMES(
     Foo, x, "X", y, "SOMETHING_ELSE", z, "z-z!?(),;");
@@ -598,14 +968,14 @@ TEST_CASE("JSON with different field names")
   for (const auto s : required_json_fields)
   {
     REQUIRE(properties.find(s) != properties.end());
-    REQUIRE(std::find(required.begin(), required.end(), s) != required.end());
+    REQUIRE(std::ranges::contains(required, s));
   }
 
   std::vector<char const*> optional_json_fields{"A", "OTHER_NAME", "c"};
   for (const auto s : optional_json_fields)
   {
     REQUIRE(properties.find(s) != properties.end());
-    REQUIRE(std::find(required.begin(), required.end(), s) == required.end());
+    REQUIRE(!std::ranges::contains(required, s));
   }
 
   renamed::Foo foo;
@@ -631,6 +1001,21 @@ TEST_CASE("JSON with different field names")
   REQUIRE(foo2.a == foo.a);
   REQUIRE(foo2.b == foo.b);
   REQUIRE(foo2.c == foo.c);
+
+  {
+    nlohmann::json j_missing;
+    j_missing["X"] = 987654;
+    REQUIRE_THROWS_WITH_AS(
+      j_missing.get<renamed::Foo>(),
+      "Missing required field 'SOMETHING_ELSE' in object",
+      ccf::JsonParseError);
+  }
+
+  {
+    const nlohmann::json j_scalar = "SECRET_VALUE";
+    REQUIRE_THROWS_WITH_AS(
+      j_scalar.get<renamed::Foo>(), "Expected object", ccf::JsonParseError);
+  }
 }
 
 TEST_CASE("example validation")

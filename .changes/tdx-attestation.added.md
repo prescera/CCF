@@ -1,0 +1,1 @@
+Nodes can run in Intel TDX trust domains, with Intel's collateral from a signed bundle that the operator supplies (`attestation.tdx_collateral_bundle_dir`). Governance registers the measurements and the minimum TCB of the nodes that may join, and JavaScript applications can verify TDX quotes with `tdx_attestation.verifyTdxAttestation`.

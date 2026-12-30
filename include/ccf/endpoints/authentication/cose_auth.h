@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ccf/crypto/pem.h"
+#include "ccf/crypto/sha256_hash.h"
 #include "ccf/endpoints/authentication/authentication_types.h"
 #include "ccf/entity_id.h"
 #include "ccf/service/signed_req.h"
@@ -35,8 +36,10 @@ namespace ccf
 
     /** COSE Envelope
      *
-     * This contains the payload at the moment, but that will be removed
-     * in later versions to be an envelope with detached content.
+     * The complete COSE_Sign1 message as received, including the payload.
+     * Use ccf::cose::edit::detach_payload to obtain a copy with the payload
+     * detached, for instance to store it alongside a payload which is
+     * already recorded elsewhere.
      */
     std::span<const uint8_t> envelope;
 
@@ -65,6 +68,9 @@ namespace ccf
 
     /** COSE Protected Header */
     GovernanceProtectedHeader protected_header;
+
+    /** SHA-256 of the verified Sig_structure for proposal creation. */
+    std::optional<crypto::Sha256Hash> proposal_tbs_digest;
 
     MemberCOSESign1AuthnIdentity(
       const std::span<const uint8_t>& content_,
@@ -195,6 +201,7 @@ namespace ccf
       msg_type_name(std::move(msg_type_name_)),
       msg_created_at_name(std::move(msg_created_at_name_))
     {}
+
     ~UserCOSESign1AuthnPolicy() override;
 
     std::unique_ptr<AuthnIdentity> authenticate(

@@ -4,6 +4,7 @@
 #include "test_common.h"
 
 #define DOCTEST_CONFIG_NO_SHORT_MACRO_NAMES
+#include <algorithm>
 #include <doctest/doctest.h>
 
 void keep_messages_for_multiple(
@@ -16,7 +17,7 @@ void keep_messages_for_multiple(
   while (it != messages.end())
   {
     if (
-      std::find(targets.begin(), targets.end(), it->first) == targets.end() ||
+      !std::ranges::contains(targets, it->first) ||
       (max_to_keep.has_value() && kept[it->first] >= *max_to_keep))
     {
       it = messages.erase(it);
@@ -57,8 +58,8 @@ void keep_earliest_append_entries_for_each_target(
 
     const uint8_t* data = contents.data();
     auto size = contents.size();
-    auto msg_type = serialized::peek<aft::RaftMsgType>(data, size);
-    if (msg_type == aft::raft_append_entries)
+    auto msg_type = serialized::peek<aft::CftMsgType>(data, size);
+    if (msg_type == aft::append_entries)
     {
       const auto ae = *(aft::AppendEntries*)data;
 
@@ -83,8 +84,8 @@ void keep_earliest_append_entries_for_each_target(
 #define TEST_DECLARE_NODE(N) \
   ccf::NodeId node_id##N(#N); \
   auto store##N = std::make_shared<Store>(node_id##N); \
-  TRaft r##N( \
-    raft_settings, \
+  TCft r##N( \
+    cft_settings, \
     std::make_unique<Adaptor>(store##N), \
     std::make_unique<aft::LedgerStubProxy>(node_id##N), \
     std::make_shared<aft::ChannelStubProxy>(), \
@@ -156,7 +157,7 @@ DOCTEST_TEST_CASE("Retention of dead leader's commit")
   // Single configuration has all nodes, fully connected
   aft::Configuration::Nodes initial_config;
 
-  std::map<ccf::NodeId, TRaft*> nodes;
+  std::map<ccf::NodeId, TCft*> nodes;
 
   // Network contains 5 nodes
   TEST_DECLARE_NODE(A);
@@ -491,6 +492,7 @@ DOCTEST_TEST_CASE("Retention of dead leader's commit")
 
 struct WorstCase
 {};
+
 struct RandomCase
 {};
 
@@ -511,7 +513,7 @@ DOCTEST_TEST_CASE_TEMPLATE("Multi-term divergence", T, WorstCase, RandomCase)
   // Single configuration has all nodes, fully connected
   aft::Configuration::Nodes initial_config;
 
-  std::map<ccf::NodeId, TRaft*> nodes;
+  std::map<ccf::NodeId, TCft*> nodes;
 
   // Network contains 3 nodes
   TEST_DECLARE_NODE(A);

@@ -3,7 +3,7 @@ Issuing Commands
 
 Clients communicate with CCF using HTTP requests, over TLS.
 
-For example, to record a message at a specific id with the :doc:`C++ sample logging application </build_apps/example>` using curl:
+For example, to record a message at a specific id with the :doc:`C++ sample logging application </build_apps/example_cpp>` using curl:
 
 .. code-block:: bash
 
@@ -38,8 +38,7 @@ COSE Sign1
 CCF accepts signed requests in `COSE Sign1 <https://www.rfc-editor.org/rfc/rfc8152.html#section-4.2>`_ format.
 
 CCF identifies the signing identity for a request via the SHA-256 digest of its certificate, represented as a hex string.
-That value must be set in the ``kid`` protected header. Additional protected headers may be necessary, for example governance endpoints
-require setting ``ccf.gov.msg.type``, ``ccf.gov.msg.created_at``, and optionally ``ccf.gov.msg.proposal_id`` on the message types where it applies.
+That value must be set in the ``kid`` protected header. Additional protected headers may be necessary, for example governance endpoints require setting ``ccf.gov.msg.type``, ``ccf.gov.msg.created_at``, and optionally ``ccf.gov.msg.proposal_id`` on the message types where it applies.
 
 A signing script (``ccf_cose_sign1``) is provided as part of the `ccf Python package <https://pypi.org/project/ccf/>`_. The output can be piped directly into curl, or any other HTTP client.
 
@@ -50,9 +49,15 @@ Idempotence
 
 To make governance commands idempotent, and to prevent potential replay attacks where old signed requests are submitted again, a creation timestamp must be set in the ``ccf.gov.msg.created_at`` protected header parameter.
 
-A fixed-sized window of proposal request digests is kept by CCF, and newly submitted proposal requests must not collide with existing entries nor be older than the median proposal request in the window. The size of the window is defined in :ref:`audit/builtin_maps:``service.config```.
+CCF keeps a bounded window of recent proposals.
+It rejects requests older than the median timestamp and requests that repeat a signed proposal in the window.
+Re-signing identical protected header bytes and payload is detected as a replay when the primary checks the v2 window and that window contains the digest of the signed bytes.
+During a rolling upgrade, older primaries check only signature digests, even for proposals recorded in both windows.
+An upgraded primary cannot detect a different signature for a proposal recorded only by an older primary because the legacy entry contains no digest of the signed bytes.
+To intentionally submit the same proposal again, use a new ``ccf.gov.msg.created_at`` timestamp.
+The size of the window is defined in :ref:`audit/builtin_maps:``service.config```.
 
-The timestamp must be submitted as a integer number of seconds since Unix epoch (Thursday 1 January 1970 00:00:00 UT).
+The timestamp must be submitted as an integer number of seconds since the Unix epoch (Thursday 1 January 1970 00:00:00 UT).
 
 COSE Schemas
 ^^^^^^^^^^^^
@@ -133,7 +138,7 @@ Acking state digest:
        | ``ccf.gov.msg.created_at = <creation timestamp>``
    * - Content
      - | { "stateDigest": "<hex digest>" }
-       | This should be the object returned by a previous call to ``GET /gov/members/state-digests/{memberId}``
+       | This should be the object returned by a previous call to ``POST /gov/members/state-digests/{memberId}:update``. Subsequent calls to ``GET /gov/members/state-digests/{memberId}`` return the same object until it is updated again.
 
 Recovery
 """"""""

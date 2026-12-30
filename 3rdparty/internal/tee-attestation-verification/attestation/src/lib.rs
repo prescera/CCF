@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+#![doc(test(attr(deny(warnings), allow(dead_code))))]
+
 //! Portable TEE attestation verification library.
 //!
 //! This crate verifies AMD SEV-SNP attestation reports and certificate
@@ -15,11 +18,7 @@
 //!
 //! - `crypto_openssl`: native OpenSSL-backed verification.
 //! - `crypto_webcrypto`: WASM WebCrypto-backed verification.
-//! - `crypto_pure_rust`: portable pure-Rust verification, selected when no target-preferred backend is enabled.
-//!
-//! ## Additional features
-//!
-//! - `kds`: enables certificate fetching from AMD KDS.
+//! - `crypto_windows`: Windows CNG and Crypt32-backed verification.
 //!
 //! # Usage
 //!
@@ -52,7 +51,6 @@
 //! ```
 //!
 
-pub(crate) use crypto;
 pub mod pinned_arks;
 pub mod snp;
 
@@ -78,34 +76,20 @@ pub fn certificate_from_der(der: &[u8]) -> Result<Certificate, Box<dyn std::erro
     Crypto::from_der(der)
 }
 
-#[cfg(feature = "kds")]
-mod certificate_chain;
-#[cfg(feature = "kds")]
-mod kds;
-#[cfg(feature = "kds")]
-pub mod sev_verification;
-#[cfg(feature = "kds")]
-pub use certificate_chain::AmdCertificates;
-#[cfg(feature = "kds")]
-pub use sev_verification::SevVerifier;
-
-#[cfg(all(target_arch = "wasm32", feature = "kds"))]
-pub mod wasm;
-
 #[cfg(test)]
 mod tests {
-    use crate::crypto::CertificateBackend;
+    use crypto::CertificateBackend;
 
     const MILAN_VCEK: &[u8] = include_bytes!("../tests/test_data/milan_vcek.pem");
 
     #[test]
     fn certificate_from_der_parses_der_encoded_certificate() {
         let cert = crate::certificate_from_pem(MILAN_VCEK).expect("PEM certificate should parse");
-        let der = crate::crypto::Crypto::to_der(&cert).expect("DER encoding should succeed");
+        let der = crypto::Crypto::to_der(&cert).expect("DER encoding should succeed");
         let reparsed = crate::certificate_from_der(&der).expect("DER certificate should parse");
 
         assert_eq!(
-            crate::crypto::Crypto::to_der(&reparsed).expect("Reparsed DER should encode"),
+            crypto::Crypto::to_der(&reparsed).expect("Reparsed DER should encode"),
             der
         );
     }

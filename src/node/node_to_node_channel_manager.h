@@ -2,18 +2,20 @@
 // Licensed under the Apache 2.0 License.
 #pragma once
 
-#include "ccf/pal/locking.h"
+#include "ccf/ds/locking.h"
 #include "channels.h"
 #include "ds/ccf_assert.h"
 #include "node/node_to_node.h"
+#include "node/node_transport.h"
+#include "tasks/periodic_task_owner.h"
 
 namespace ccf
 {
-  class NodeToNodeChannelManager : public NodeToNode
+  class NodeToNodeChannelManager : public NodeToNode,
+                                   public ccf::tasks::PeriodicTaskOwner
   {
   private:
-    ringbuffer::AbstractWriterFactory& writer_factory;
-    ringbuffer::WriterPtr to_host;
+    std::shared_ptr<AbstractNodeTransport> transport;
 
     struct ChannelInfo
     {
@@ -22,7 +24,7 @@ namespace ccf
     };
 
     std::unordered_map<NodeId, ChannelInfo> channels;
-    ccf::pal::Mutex lock; //< Protects access to channels map
+    ccf::ds::Mutex lock; //< Protects access to channels map
 
     struct ThisNode
     {
@@ -31,6 +33,7 @@ namespace ccf
       ccf::crypto::ECKeyPairPtr node_kp;
       std::optional<ccf::crypto::Pem> endorsed_node_cert = std::nullopt;
     };
+
     std::unique_ptr<ThisNode> this_node; //< Not available at construction, only
                                          // after calling initialize()
 
@@ -60,7 +63,7 @@ namespace ccf
           "Node-to-node message limit has not yet been set");
       }
 
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       auto search = channels.find(peer_id);
       if (search != channels.end())
@@ -86,7 +89,7 @@ namespace ccf
 
       // Create channel
       auto channel = std::make_shared<Channel>(
-        writer_factory,
+        transport,
         this_node->service_cert,
         this_node->node_kp,
         *endorsed_node_cert,
@@ -100,10 +103,19 @@ namespace ccf
 
   public:
     NodeToNodeChannelManager(
-      ringbuffer::AbstractWriterFactory& writer_factory_) :
-      writer_factory(writer_factory_),
-      to_host(writer_factory_.create_writer_to_outside())
+      std::shared_ptr<AbstractNodeTransport> transport_) :
+      transport(std::move(transport_))
     {}
+
+    void register_periodic_tasks(
+      ccf::tasks::JobBoard& job_board, std::chrono::milliseconds period)
+    {
+      schedule_periodic_task(
+        job_board,
+        period,
+        [this](std::chrono::milliseconds elapsed) { tick(elapsed); },
+        "Node channel maintenance");
+    }
 
     void initialize(
       const NodeId& self_id,
@@ -134,7 +146,7 @@ namespace ccf
     void set_endorsed_node_cert(
       const ccf::crypto::Pem& endorsed_node_cert) override
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
       this_node->endorsed_node_cert = endorsed_node_cert;
     }
 
@@ -150,7 +162,7 @@ namespace ccf
 
     void tick(std::chrono::milliseconds elapsed) override
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       if (idle_timeout.has_value())
       {
@@ -183,17 +195,13 @@ namespace ccf
       const std::string& peer_hostname,
       const std::string& peer_service) override
     {
-      RINGBUFFER_WRITE_MESSAGE(
-        ccf::associate_node_address,
-        to_host,
-        peer_id.value(),
-        peer_hostname,
-        peer_service);
+      transport->associate_node_address(peer_id, peer_hostname, peer_service);
     }
 
-    bool have_channel(const ccf::NodeId& nid) override
+    // Only used by tests.
+    bool have_channel(const ccf::NodeId& nid)
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
       return channels.find(nid) != channels.end();
     }
 
@@ -239,18 +247,6 @@ namespace ccf
       return get_channel(from)->recv_authenticated(header, data, size);
     }
 
-    bool recv_authenticated_with_load(
-      const NodeId& from, const uint8_t*& data, size_t& size) override
-    {
-      CCF_ASSERT_FMT(
-        this_node != nullptr,
-        "Calling recv_authenticated_with_load (from {}) before channel manager "
-        "is initialized",
-        from);
-
-      return get_channel(from)->recv_authenticated_with_load(data, size);
-    }
-
     std::vector<uint8_t> recv_encrypted(
       const NodeId& from,
       std::span<const uint8_t> header,
@@ -292,7 +288,7 @@ namespace ccf
 
     void close_channel(const NodeId& peer_id) override
     {
-      std::lock_guard<ccf::pal::Mutex> guard(lock);
+      std::lock_guard<ccf::ds::Mutex> guard(lock);
 
       auto search = channels.find(peer_id);
       if (search != channels.end())

@@ -4,9 +4,9 @@
 
 #include "ccf/crypto/hash_provider.h"
 #include "ccf/crypto/sha256_hash.h"
-#include "ledger_filenames.h"
+#include "ds/time_bound_logger.h"
+#include "ledger/filenames.h"
 #include "snapshots/filenames.h"
-#include "time_bound_logger.h"
 #include "timer.h"
 
 #include <algorithm>
@@ -51,23 +51,15 @@ namespace asynchost
           continue;
         }
 
-        auto file_name = entry.path().filename().string();
-
-        if (!is_ledger_file_name_committed(file_name))
+        const auto file_name = entry.path().filename().string();
+        const auto range =
+          ccf::ledger::get_ledger_committed_range_from_file_name(file_name);
+        if (!range.has_value())
         {
           continue;
         }
 
-        try
-        {
-          auto start_idx = get_start_idx_from_file_name(file_name);
-          result.emplace_back(start_idx, entry.path());
-        }
-        catch (const std::exception& e)
-        {
-          LOG_DEBUG_FMT(
-            "Skipping ledger file {} during cleanup: {}", file_name, e.what());
-        }
+        result.emplace_back(range->first, entry.path());
       }
 
       // Sort ascending by start index (oldest first)
@@ -85,7 +77,7 @@ namespace asynchost
     {
       std::ifstream f;
       {
-        TimeBoundLogger log_if_slow(
+        ccf::ds::TimeBoundLogger log_if_slow(
           fmt::format("Hashing file - ifstream open({})", path));
         f.open(path, std::ios::binary);
       }
@@ -97,7 +89,7 @@ namespace asynchost
       auto hasher = ccf::crypto::make_incremental_sha256();
       std::vector<uint8_t> buf(HASH_READ_CHUNK_SIZE);
       {
-        TimeBoundLogger log_if_slow(
+        ccf::ds::TimeBoundLogger log_if_slow(
           fmt::format("Hashing file - read loop({})", path));
         while (f.read(reinterpret_cast<char*>(buf.data()), buf.size()) ||
                f.gcount() > 0)
@@ -124,67 +116,78 @@ namespace asynchost
     {
       namespace fs = std::filesystem;
 
-      auto local_hash = hash_file(local_path);
-      if (!local_hash.has_value())
-      {
-        // Distinguish between a concurrent deletion (benign) and a genuine
-        // read error on an existing file. Use non-throwing overloads to
-        // avoid exceptions from permission issues or broken mounts.
+      const auto check_local_file_status =
+        [&]() -> std::optional<DigestCheckResult> {
         std::error_code ec;
-        const auto exists = fs::exists(local_path, ec);
-        if (ec)
-        {
-          LOG_FAIL_FMT(
-            "Failed to query existence of ledger chunk {}: {}. "
-            "Skipping deletion.",
-            local_path.filename(),
-            ec.message());
-          return DigestCheckResult::no_match;
-        }
-        if (!exists)
+        const auto status = fs::status(local_path, ec);
+        if (status.type() == fs::file_type::not_found)
         {
           LOG_INFO_FMT(
             "Ledger chunk {} no longer exists, skipping",
             local_path.filename());
           return DigestCheckResult::file_gone;
         }
-
-        ec.clear();
-        const auto is_reg = fs::is_regular_file(local_path, ec);
         if (ec)
         {
           LOG_FAIL_FMT(
-            "Failed to query type of ledger chunk {}: {}. "
+            "Failed to query status of ledger chunk {}: {}. "
             "Skipping deletion.",
             local_path.filename(),
             ec.message());
           return DigestCheckResult::no_match;
         }
-        if (!is_reg)
+        if (!fs::is_regular_file(status))
         {
           LOG_INFO_FMT(
             "Ledger chunk {} is no longer a regular file, skipping",
             local_path.filename());
           return DigestCheckResult::file_gone;
         }
+        return std::nullopt;
+      };
 
-        LOG_FAIL_FMT(
-          "Ledger chunk {} exists but could not be read, skipping deletion",
-          local_path.filename());
-        return DigestCheckResult::no_match;
-      }
-
+      std::optional<ccf::crypto::Sha256Hash> local_hash;
       auto file_name = local_path.filename();
 
       for (const auto& ro_dir : read_only_dirs)
       {
         auto candidate = ro_dir / file_name;
         std::error_code ec;
-        if (
-          !fs::exists(candidate, ec) || ec ||
-          !fs::is_regular_file(candidate, ec) || ec)
+        const auto status = fs::status(candidate, ec);
+        if (status.type() == fs::file_type::not_found)
         {
           continue;
+        }
+        if (ec)
+        {
+          LOG_FAIL_FMT(
+            "Failed to query ledger chunk {} in read-only directory {}: {}. "
+            "Skipping deletion.",
+            file_name,
+            ro_dir,
+            ec.message());
+          continue;
+        }
+        if (!fs::is_regular_file(status))
+        {
+          continue;
+        }
+
+        if (!local_hash.has_value())
+        {
+          local_hash = hash_file(local_path);
+          if (!local_hash.has_value())
+          {
+            const auto result = check_local_file_status();
+            if (result.has_value())
+            {
+              return result.value();
+            }
+            LOG_FAIL_FMT(
+              "Ledger chunk {} exists but could not be read, skipping deletion",
+              local_path.filename());
+            return DigestCheckResult::no_match;
+          }
         }
 
         try
@@ -222,6 +225,14 @@ namespace asynchost
         }
       }
 
+      if (!local_hash.has_value())
+      {
+        const auto result = check_local_file_status();
+        if (result.has_value())
+        {
+          return result.value();
+        }
+      }
       return DigestCheckResult::no_match;
     }
 
@@ -234,7 +245,8 @@ namespace asynchost
       std::vector<std::filesystem::path> directories{dir};
       try
       {
-        return snapshots::find_committed_snapshots_in_directories(directories);
+        return ccf::snapshots::find_committed_snapshots_in_directories(
+          directories);
       }
       catch (const std::filesystem::filesystem_error& e)
       {
@@ -270,7 +282,7 @@ namespace asynchost
         committed_snapshots,
       size_t max_retained)
     {
-      TimeBoundLogger log_if_slow(
+      ccf::ds::TimeBoundLogger log_if_slow(
         "Cleaning snapshots", std::chrono::seconds(1));
 
       if (committed_snapshots.size() > max_retained)
@@ -288,7 +300,7 @@ namespace asynchost
             max_retained);
           std::error_code ec;
           {
-            TimeBoundLogger log_remove_if_slow(fmt::format(
+            ccf::ds::TimeBoundLogger log_remove_if_slow(fmt::format(
               "Deleting old snapshot - remove({})", path.filename()));
             std::filesystem::remove(path, ec);
           }
@@ -309,7 +321,7 @@ namespace asynchost
       size_t max_retained,
       std::optional<size_t> snapshot_watermark = std::nullopt)
     {
-      TimeBoundLogger log_if_slow(
+      ccf::ds::TimeBoundLogger log_if_slow(
         fmt::format(
           "Cleaning ledger chunks from {}, watermark={}",
           main_dir,
@@ -364,7 +376,8 @@ namespace asynchost
         // onwards for disaster recovery.
         if (snapshot_watermark.has_value())
         {
-          auto end_idx = get_last_idx_from_file_name(path.filename().string());
+          auto end_idx =
+            ccf::ledger::get_last_idx_from_file_name(path.filename().string());
           if (
             end_idx.has_value() &&
             end_idx.value() >= snapshot_watermark.value())
@@ -401,7 +414,7 @@ namespace asynchost
           max_retained);
         std::error_code ec;
         {
-          TimeBoundLogger log_remove_if_slow(fmt::format(
+          ccf::ds::TimeBoundLogger log_remove_if_slow(fmt::format(
             "Deleting old ledger chunk - remove({})", path.filename()));
           std::filesystem::remove(path, ec);
         }
@@ -570,5 +583,5 @@ namespace asynchost
     }
   };
 
-  using FilesCleanupTimer = proxy_ptr<Timer<FilesCleanupImpl>>;
+  using FilesCleanupTimer = ccf::uv::proxy_ptr<Timer<FilesCleanupImpl>>;
 }

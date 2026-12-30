@@ -9,7 +9,6 @@
 #include "kv/tx_pimpl.h"
 #include "kv_serialiser.h"
 #include "kv_types.h"
-#include "node/rpc/claims.h"
 
 #include <list>
 
@@ -28,6 +27,35 @@ namespace ccf::kv
     };
 
   protected:
+    class MapSetLockGuard
+    {
+    private:
+      AbstractStore& store;
+      const bool locked;
+
+    public:
+      MapSetLockGuard(AbstractStore& store_, bool should_lock) :
+        store(store_),
+        locked(should_lock)
+      {
+        if (locked)
+        {
+          store.lock_map_set();
+        }
+      }
+
+      ~MapSetLockGuard()
+      {
+        if (locked)
+        {
+          store.unlock_map_set();
+        }
+      }
+
+      MapSetLockGuard(const MapSetLockGuard&) = delete;
+      MapSetLockGuard& operator=(const MapSetLockGuard&) = delete;
+    };
+
     bool committed = false;
     bool success = false;
 
@@ -36,8 +64,7 @@ namespace ccf::kv
     TxFlags flags = 0;
     SerialisedEntryFlags entry_flags = 0;
 
-    void serialise_all_changes(
-      KvStoreSerialiser& serialiser, bool include_reads)
+    void serialise_all_changes(KvStoreSerialiser& serialiser)
     {
       // Process in security domain order
       for (auto domain : {SecurityDomain::PUBLIC, SecurityDomain::PRIVATE})
@@ -48,7 +75,7 @@ namespace ccf::kv
           const auto& changeset = it.second.changeset;
           if (map->get_security_domain() == domain && changeset->has_writes())
           {
-            map->serialise_changes(changeset.get(), serialiser, include_reads);
+            map->serialise_changes(changeset.get(), serialiser);
           }
         }
       }
@@ -62,8 +89,7 @@ namespace ccf::kv
         });
     }
 
-    size_t projected_serialised_size(
-      const ccf::ClaimsDigest& claims_digest_, bool include_reads = false)
+    size_t projected_serialised_size(const ccf::ClaimsDigest& claims_digest_)
     {
       if (claims_digest_.empty())
       {
@@ -86,7 +112,7 @@ namespace ccf::kv
         ccf::crypto::Sha256Hash{},
         claims_digest_);
 
-      serialise_all_changes(size_serialiser, include_reads);
+      serialise_all_changes(size_serialiser);
 
       return size_serialiser.get_serialised_size();
     }
@@ -95,8 +121,7 @@ namespace ccf::kv
       ccf::crypto::Sha256Hash& commit_evidence_digest,
       std::string& commit_evidence,
       const ccf::ClaimsDigest& claims_digest_,
-      size_t max_transaction_size,
-      bool include_reads = false)
+      size_t max_transaction_size)
     {
       if (!committed)
       {
@@ -144,7 +169,7 @@ namespace ccf::kv
         false /* historical_hint */,
         max_transaction_size);
 
-      serialise_all_changes(serialiser, include_reads);
+      serialise_all_changes(serialiser);
       return serialiser.get_raw_data();
     }
 
@@ -160,9 +185,9 @@ namespace ccf::kv
      *
      * A transaction can either succeed and replicate
      * (`ccf::kv::CommitResult::SUCCESS`), fail because of a conflict with other
-     * transactions (`ccf::kv::CommitResult::FAIL_CONFLICT`), or succeed
-     * locally, but fail to replicate
-     * (`ccf::kv::CommitResult::FAIL_NO_REPLICATE`).
+     * transactions (`ccf::kv::CommitResult::FAIL_CONFLICT`), or fail to
+     * replicate (`ccf::kv::CommitResult::FAIL_NO_REPLICATE`). A transaction
+     * whose commit term is stale is rejected before its writes are applied.
      *
      * Transactions that fail are rolled back, no matter the reason.
      *
@@ -170,8 +195,6 @@ namespace ccf::kv
      */
     CommitResult commit(
       const ccf::ClaimsDigest& claims = ccf::empty_claims(),
-      std::function<std::tuple<Version, Version>(bool has_new_map)>
-        version_resolver = nullptr,
       WriteSetObserver write_set_observer = nullptr)
     {
       if (committed)
@@ -179,10 +202,14 @@ namespace ccf::kv
         throw std::logic_error("Transaction already committed");
       }
 
+#ifdef CCF_KV_TRACING
+      trace::Commit trace_commit(pimpl->trace_attempt.id);
+#endif
       if (all_changes.empty())
       {
         committed = true;
         success = true;
+        KV_TRACE(trace_commit.result("success", 0));
         return CommitResult::SUCCESS;
       }
 
@@ -206,31 +233,84 @@ namespace ccf::kv
       // If this transaction creates any maps, ensure that commit gets a
       // consistent snapshot of the existing map set
       const bool maps_created = !pimpl->created_maps.empty();
-      if (maps_created)
-      {
-        this->pimpl->store->lock_map_set();
-      }
 
       ccf::kv::ConsensusHookPtrs hooks;
 
       std::optional<Version> new_maps_conflict_version = std::nullopt;
 
       bool track_deletes_on_missing_keys = false;
-      auto c = apply_changes(
-        all_changes,
-        version_resolver == nullptr ?
-          [&](bool has_new_map) {
-            return pimpl->store->next_version(has_new_map);
-          } :
-          version_resolver,
-        hooks,
-        pimpl->created_maps,
-        new_maps_conflict_version,
-        track_deletes_on_missing_keys);
-
-      if (maps_created)
+      bool commit_term_changed = false;
+      std::optional<Version> c;
+      std::optional<Version> expected_rollback_count;
+#ifdef CCF_KV_TRACING
+      trace::Json trace_writes;
+      if (trace::enabled())
       {
-        this->pimpl->store->unlock_map_set();
+        trace_writes = trace::Json::array();
+        for (const auto& [map_name, mc] : all_changes)
+        {
+          for (const auto& [key, value] : mc.changeset->writes)
+          {
+            trace_writes.push_back(
+              {{"map", map_name},
+               {"key", ccf::ds::to_hex(key)},
+               {"value", trace::bytes(value.has_value() ? &*value : nullptr)}});
+          }
+        }
+      }
+#endif
+      const auto force_ledger_chunk =
+        tx_flag_enabled(TxFlag::LEDGER_CHUNK_AT_NEXT_SIGNATURE);
+      const auto snapshot_at_next_signature =
+        tx_flag_enabled(TxFlag::SNAPSHOT_AT_NEXT_SIGNATURE);
+
+      // Held from before any write is applied until the Store flags have been
+      // applied, so that consensus cannot discard local state in between.
+      // Read-only transactions that do not request a snapshot do not need it,
+      // and can commit on any node.
+      LocalWritePermit permit;
+      if (has_writes() || snapshot_at_next_signature)
+      {
+        permit = pimpl->store->acquire_local_write_permit();
+      }
+
+      if (snapshot_at_next_signature && !permit.allows_writes())
+      {
+        // A snapshot can only be requested on a node that will emit the next
+        // signature. A transaction which writes is refused anyway, when it is
+        // allocated a version.
+        LOG_TRACE_FMT(
+          "Could not request a snapshot because this node does not accept "
+          "local writes");
+        KV_TRACE(trace_commit.result("no_replicate", 0));
+        return CommitResult::FAIL_NO_REPLICATE;
+      }
+
+      {
+        MapSetLockGuard map_set_guard(*pimpl->store, maps_created);
+#ifdef CCF_KV_TRACING
+        trace::Context trace_context(
+          pimpl->trace_attempt.id, &trace_writes, &trace_commit);
+#endif
+        c = apply_changes(
+          all_changes,
+          [&]() {
+            auto resolution =
+              pimpl->store->next_version(pimpl->commit_view, permit);
+            commit_term_changed = !resolution.has_value();
+            if (!resolution.has_value())
+            {
+              return std::optional<Version>{};
+            }
+
+            const auto [resolved_version, rollback_count] = resolution.value();
+            expected_rollback_count = rollback_count;
+            return std::optional<Version>(resolved_version);
+          },
+          hooks,
+          pimpl->created_maps,
+          new_maps_conflict_version,
+          track_deletes_on_missing_keys);
       }
 
       success = c.has_value();
@@ -239,34 +319,62 @@ namespace ccf::kv
       {
         // This Tx is now in a dead state. Caller should create a new Tx and try
         // again.
+        if (commit_term_changed)
+        {
+          LOG_TRACE_FMT(
+            "Could not commit transaction because its commit term changed");
+          KV_TRACE(trace_commit.result("no_replicate", 0));
+          return CommitResult::FAIL_NO_REPLICATE;
+        }
+
         LOG_TRACE_FMT("Could not commit transaction due to conflict");
+        KV_TRACE(trace_commit.result("conflict", 0));
         return CommitResult::FAIL_CONFLICT;
       }
 
       committed = true;
       version = c.value();
 
-      if (tx_flag_enabled(TxFlag::LEDGER_CHUNK_AT_NEXT_SIGNATURE))
+      if (version == NoVersion)
       {
-        auto chunker = pimpl->store->get_chunker();
-        if (chunker)
+        // Read-only transaction. It has no version to attach a ledger chunk
+        // to, but a requested snapshot must still be armed, as it was before
+        // these flags became rollback-sensitive.
+        if (snapshot_at_next_signature)
         {
-          chunker->force_end_of_chunk(version);
+          pimpl->store->set_flag(
+            AbstractStore::StoreFlag::SNAPSHOT_AT_NEXT_SIGNATURE);
+          unset_tx_flag(TxFlag::SNAPSHOT_AT_NEXT_SIGNATURE);
+        }
+        KV_TRACE(trace_commit.result("success", 0));
+        return CommitResult::SUCCESS;
+      }
+
+      // These side effects outlive this transaction, so they must not be
+      // applied if a concurrent rollback has already discarded its writes.
+      if (force_ledger_chunk || snapshot_at_next_signature)
+      {
+        if (!expected_rollback_count.has_value())
+        {
+          throw std::logic_error(
+            "Transaction was allocated a version without a rollback count");
+        }
+
+        if (!pimpl->store->apply_tx_flags(
+              version,
+              pimpl->commit_view,
+              expected_rollback_count.value(),
+              force_ledger_chunk,
+              snapshot_at_next_signature))
+        {
+          KV_TRACE(trace_commit.result("no_replicate", version));
+          return CommitResult::FAIL_NO_REPLICATE;
         }
       }
 
-      if (tx_flag_enabled(TxFlag::SNAPSHOT_AT_NEXT_SIGNATURE))
-      {
-        pimpl->store->set_flag(
-          AbstractStore::StoreFlag::SNAPSHOT_AT_NEXT_SIGNATURE);
-        unset_tx_flag(TxFlag::SNAPSHOT_AT_NEXT_SIGNATURE);
-      }
-
-      if (version == NoVersion)
-      {
-        // Read-only transaction
-        return CommitResult::SUCCESS;
-      }
+      // Store::commit() acquires its own permit, and the write set observer
+      // may call into the Store, so this must not be held past here.
+      permit.release();
 
       // From here, we have received a unique commit version and made
       // modifications to our local kv. If we fail in any way, we cannot
@@ -289,13 +397,14 @@ namespace ccf::kv
 
         if (write_set_observer != nullptr)
         {
+          KV_TRACE(trace::unsupported(pimpl->store, "write set observer"));
           ccf::crypto::Sha256Hash ws_digest({data.data(), data.size()});
           write_set_observer(ws_digest, commit_evidence);
         }
 
         auto claims_ = claims;
 
-        return pimpl->store->commit(
+        auto result = pimpl->store->commit(
           {pimpl->commit_view, version},
           std::make_unique<MovePendingTx>(
             std::move(data),
@@ -303,6 +412,12 @@ namespace ccf::kv
             std::move(commit_evidence_digest),
             std::move(hooks)),
           false);
+        KV_TRACE(trace_commit.result(
+          result == CommitResult::SUCCESS         ? "success" :
+            result == CommitResult::FAIL_CONFLICT ? "conflict" :
+                                                    "no_replicate",
+          version));
+        return result;
       }
       catch (const std::exception& e)
       {
@@ -388,6 +503,8 @@ namespace ccf::kv
 
     void set_read_txid(const TxID& tx_id, Term commit_view_)
     {
+      KV_TRACE(
+        trace::unsupported(pimpl->store, "explicit read transaction ID"));
       if (pimpl->read_txid.has_value())
       {
         throw std::logic_error("Read TxID already set");
@@ -403,6 +520,7 @@ namespace ccf::kv
 
     virtual void set_tx_flag(TxFlag flag)
     {
+      KV_TRACE(trace::unsupported(pimpl->store, "transaction ledger flags"));
       flags |= static_cast<TxFlags>(flag);
     }
 
@@ -439,6 +557,7 @@ namespace ccf::kv
       rollback_count(rollback_count_)
     {
       version = reserved_tx_id.seqno;
+      KV_TRACE(trace::unsupported(pimpl->store, "reserved transaction"));
       pimpl->commit_view = reserved_tx_id.view;
       pimpl->read_txid = TxID(read_term, reserved_tx_id.seqno - 1);
     }
@@ -451,21 +570,47 @@ namespace ccf::kv
         throw std::logic_error("Transaction already committed");
       }
 
-      if (all_changes.empty())
+      // A reserved transaction must fill its version with a ledger entry, so
+      // one which only reads would leave a hole at that version.
+      if (!has_writes())
       {
         throw std::logic_error("Reserved transaction cannot be empty");
       }
 
+      // A reserved transaction must be committed from inside Store::commit,
+      // whose permit keeps this stable and whose view check rejects a TxID
+      // reserved in an earlier term before this is called. Its TxID may have
+      // been reserved before a step-down, so it must not write the follower's
+      // maps.
+      if (!pimpl->store->local_writes_enabled())
+      {
+        committed = true;
+        return {
+          CommitResult::FAIL_NO_REPLICATE, {}, ccf::empty_claims(), {}, {}};
+      }
+
       std::vector<ConsensusHookPtr> hooks;
       bool track_deletes_on_missing_keys = false;
-      auto c = apply_changes(
-        all_changes,
-        [this](bool) { return std::make_tuple(version, version - 1); },
-        hooks,
-        pimpl->created_maps,
-        version,
-        track_deletes_on_missing_keys,
-        rollback_count);
+
+      // A reserved transaction can create maps too - the first signature
+      // creates the signature tables. As in commit(), hold the map set while
+      // applying, so that add_dynamic_map() does not mutate it underneath a
+      // concurrent reader.
+      const bool maps_created = !pimpl->created_maps.empty();
+
+      std::optional<Version> c;
+      {
+        MapSetLockGuard map_set_guard(*pimpl->store, maps_created);
+        c = apply_changes(
+          all_changes,
+          [this]() { return version; },
+          hooks,
+          pimpl->created_maps,
+          version,
+          track_deletes_on_missing_keys,
+          rollback_count);
+      }
+
       success = c.has_value();
 
       if (!success)
@@ -485,20 +630,26 @@ namespace ccf::kv
 
       // This is a signature and, if the ledger chunking or snapshot flags are
       // enabled, we want the host to create a chunk when it sees this entry.
-      // version_lock held by Store::commit
-      if (pimpl->store->should_create_ledger_chunk_unsafe(version))
+      // Deciding this and recording the chunk must be atomic with respect to
+      // rollback, so that a signature a rollback discards leaves no marker
+      // behind.
+      const auto should_create_chunk =
+        pimpl->store->should_create_ledger_chunk_for_reserved_tx(
+          version, pimpl->commit_view, rollback_count);
+      if (!should_create_chunk.has_value())
+      {
+        committed = true;
+        return {
+          CommitResult::FAIL_NO_REPLICATE, {}, ccf::empty_claims(), {}, {}};
+      }
+
+      if (should_create_chunk.value())
       {
         entry_flags |= EntryFlags::FORCE_LEDGER_CHUNK_AFTER;
         LOG_DEBUG_FMT(
           "Ending ledger chunk with signature at {}.{}",
           pimpl->commit_view,
           version);
-
-        auto chunker = pimpl->store->get_chunker();
-        if (chunker)
-        {
-          chunker->produced_chunk_at(version);
-        }
       }
 
       committed = true;

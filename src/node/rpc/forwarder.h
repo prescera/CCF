@@ -2,11 +2,11 @@
 // Licensed under the Apache 2.0 License.
 #pragma once
 
-#include "enclave/forwarder_types.h"
-#include "enclave/rpc_map.h"
-#include "http/http_rpc_context.h"
 #include "kv/kv_types.h"
 #include "node/node_to_node.h"
+#include "node/rpc/forwarder_types.h"
+#include "node/rpc/http_rpc_context.h"
+#include "node/rpc/rpc_map.h"
 #include "tasks/basic_task.h"
 #include "tasks/task_system.h"
 
@@ -30,15 +30,26 @@ namespace ccf
     std::weak_ptr<ccf::AbstractRPCResponder> rpcresponder;
     std::shared_ptr<ChannelProxy> n2n_channels;
     std::weak_ptr<ccf::RPCMap> rpc_map;
-    NodeId self;
 
     using ForwardedCommandId = ForwardedHeader_v2::ForwardedCommandId;
     ForwardedCommandId next_command_id = 0;
 
     std::unordered_map<ForwardedCommandId, ccf::tasks::Task> timeout_tasks;
-    ccf::pal::Mutex timeout_tasks_lock;
+    ccf::ds::Mutex timeout_tasks_lock;
 
     using IsCallerCertForwarded = bool;
+
+    template <typename T>
+    std::pair<T, std::vector<uint8_t>> receive_forwarded(
+      const NodeId& from, const uint8_t*& data, size_t& size, bool tls)
+    {
+      if (!tls)
+      {
+        return n2n_channels->template recv_encrypted<T>(from, data, size);
+      }
+      const auto header = serialized::read<T>(data, size);
+      return {header, serialized::read(data, size, size)};
+    }
 
     void send_timeout_error_response(
       NodeId to,
@@ -48,17 +59,17 @@ namespace ccf
       auto rpc_responder_shared = rpcresponder.lock();
       if (rpc_responder_shared)
       {
-        auto response = ::http::Response(HTTP_STATUS_GATEWAY_TIMEOUT);
-        auto body = fmt::format(
-          "Request was forwarded to node {}, but no response was received "
-          "after {}ms",
-          to,
-          timeout.count());
-        response.set_body(body);
-        response.set_header(
-          http::headers::CONTENT_TYPE, http::headervalues::contenttype::TEXT);
         rpc_responder_shared->reply_async(
-          client_session_id, false, response.build_response());
+          client_session_id,
+          false,
+          ::http::error(
+            HTTP_STATUS_GATEWAY_TIMEOUT,
+            ccf::errors::ForwardingTimeout,
+            fmt::format(
+              "Request was forwarded to node {}, but no response was received "
+              "after {}ms",
+              to,
+              timeout.count())));
       }
     }
 
@@ -71,11 +82,6 @@ namespace ccf
       n2n_channels(std::move(n2n_channels)),
       rpc_map(std::move(rpc_map_))
     {}
-
-    void initialize(const NodeId& self_)
-    {
-      self = self_;
-    }
 
     bool forward_command(
       std::shared_ptr<ccf::RpcContextImpl> rpc_ctx,
@@ -110,7 +116,7 @@ namespace ccf
 
       ForwardedCommandId command_id = 0;
       {
-        std::lock_guard<ccf::pal::Mutex> guard(timeout_tasks_lock);
+        std::lock_guard<ccf::ds::Mutex> guard(timeout_tasks_lock);
         command_id = next_command_id++;
         auto task =
           ccf::tasks::make_basic_task([this, to, client_session_id, timeout]() {
@@ -134,7 +140,7 @@ namespace ccf
 
     template <typename TFwdHdr>
     std::shared_ptr<::http::HttpRpcContext> recv_forwarded_command(
-      const NodeId& from, const uint8_t* data, size_t size)
+      const NodeId& from, const uint8_t* data, size_t size, bool tls = false)
     {
       std::pair<TFwdHdr, std::vector<uint8_t>> r;
       try
@@ -142,7 +148,7 @@ namespace ccf
         LOG_TRACE_FMT("Receiving forwarded command of {} bytes", size);
         LOG_TRACE_FMT(" => {:02x}", fmt::join(data, data + size, ""));
 
-        r = n2n_channels->template recv_encrypted<TFwdHdr>(from, data, size);
+        r = receive_forwarded<TFwdHdr>(from, data, size, tls);
       }
       catch (const std::logic_error& err)
       {
@@ -223,7 +229,7 @@ namespace ccf
 
     template <typename TFwdHdr>
     std::optional<ForwardedResponseResult> recv_forwarded_response(
-      const NodeId& from, const uint8_t* data, size_t size)
+      const NodeId& from, const uint8_t* data, size_t size, bool tls = false)
     {
       std::pair<TFwdHdr, std::vector<uint8_t>> r;
       try
@@ -231,7 +237,7 @@ namespace ccf
         LOG_TRACE_FMT("Receiving response of {} bytes", size);
         LOG_TRACE_FMT(" => {:02x}", fmt::join(data, data + size, ""));
 
-        r = n2n_channels->template recv_encrypted<TFwdHdr>(from, data, size);
+        r = receive_forwarded<TFwdHdr>(from, data, size, tls);
       }
       catch (const std::logic_error& err)
       {
@@ -286,7 +292,11 @@ namespace ccf
       return fwd_handler;
     }
 
-    void recv_message(const ccf::NodeId& from, const uint8_t* data, size_t size)
+    void recv_message(
+      const ccf::NodeId& from,
+      const uint8_t* data,
+      size_t size,
+      bool tls = false)
     {
       try
       {
@@ -299,69 +309,10 @@ namespace ccf
 
         switch (forwarded_msg)
         {
-          case ForwardedMsg::forwarded_cmd_v1:
-          {
-            auto ctx =
-              recv_forwarded_command<ForwardedHeader_v1>(from, data, size);
-
-            auto fwd_handler = get_forwarder_handler(ctx);
-            if (fwd_handler == nullptr)
-            {
-              return;
-            }
-
-            // frame_format is deliberately unset, the forwarder ignores it
-            // and expects the same format they forwarded.
-            ForwardedHeader_v1 response_header{
-              ForwardedMsg::forwarded_response_v1};
-
-            LOG_DEBUG_FMT("Sending forwarded response to {}", from);
-            fwd_handler->process_forwarded(ctx);
-
-            send_forwarded_response(
-              ctx->get_session_context()->client_session_id,
-              from,
-              response_header,
-              ctx->serialise_response());
-            break;
-          }
-
-          case ForwardedMsg::forwarded_cmd_v2:
-          {
-            auto ctx =
-              recv_forwarded_command<ForwardedHeader_v2>(from, data, size);
-
-            auto fwd_handler = get_forwarder_handler(ctx);
-            if (fwd_handler == nullptr)
-            {
-              return;
-            }
-
-            const auto forwarded_hdr_v2 =
-              serialized::peek<ForwardedHeader_v2>(data, size);
-            const auto cmd_id = forwarded_hdr_v2.id;
-
-            fwd_handler->process_forwarded(ctx);
-
-            // frame_format is deliberately unset, the forwarder ignores it
-            // and expects the same format they forwarded.
-            ForwardedHeader_v2 response_header{
-              {ForwardedMsg::forwarded_response_v2, {}}, cmd_id};
-
-            LOG_DEBUG_FMT("Sending forwarded response to {}", from);
-
-            send_forwarded_response(
-              ctx->get_session_context()->client_session_id,
-              from,
-              response_header,
-              ctx->serialise_response());
-            break;
-          }
-
           case ForwardedMsg::forwarded_cmd_v3:
           {
             auto ctx = recv_forwarded_command<ForwardedCommandHeader_v3>(
-              from, data, size);
+              from, data, size, tls);
 
             auto fwd_handler = get_forwarder_handler(ctx);
             if (fwd_handler == nullptr)
@@ -391,7 +342,6 @@ namespace ccf
           }
 
           case ForwardedMsg::forwarded_response_v3:
-          case ForwardedMsg::forwarded_response_v2:
           {
             const auto forwarded_hdr_v2 =
               serialized::peek<ForwardedHeader_v2>(data, size);
@@ -399,7 +349,7 @@ namespace ccf
 
             // Cancel and delete the corresponding timeout task, so it will no
             // longer trigger a timeout error
-            std::lock_guard<ccf::pal::Mutex> guard(timeout_tasks_lock);
+            std::lock_guard<ccf::ds::Mutex> guard(timeout_tasks_lock);
             auto it = timeout_tasks.find(cmd_id);
             if (it != timeout_tasks.end())
             {
@@ -414,27 +364,9 @@ namespace ccf
                 cmd_id);
               return;
             }
-            // Deliberate fall-through
-          }
 
-          case ForwardedMsg::forwarded_response_v1:
-          {
-            std::optional<ForwardedResponseResult> rep;
-            if (forwarded_msg == ForwardedMsg::forwarded_response_v3)
-            {
-              rep = recv_forwarded_response<ForwardedResponseHeader_v3>(
-                from, data, size);
-            }
-            else if (forwarded_msg == ForwardedMsg::forwarded_response_v2)
-            {
-              rep =
-                recv_forwarded_response<ForwardedHeader_v2>(from, data, size);
-            }
-            else
-            {
-              rep =
-                recv_forwarded_response<ForwardedHeader_v1>(from, data, size);
-            }
+            auto rep = recv_forwarded_response<ForwardedResponseHeader_v3>(
+              from, data, size, tls);
 
             if (!rep.has_value())
             {
@@ -456,6 +388,18 @@ namespace ccf
               return;
             }
 
+            break;
+          }
+
+          case ForwardedMsg::forwarded_cmd_v1:
+          case ForwardedMsg::forwarded_response_v1:
+          case ForwardedMsg::forwarded_cmd_v2:
+          case ForwardedMsg::forwarded_response_v2:
+          {
+            LOG_FAIL_FMT(
+              "Forwarded msg type {} is no longer supported on receive, "
+              "dropping message",
+              (size_t)forwarded_msg);
             break;
           }
 

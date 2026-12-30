@@ -40,6 +40,12 @@ function hexStrToBuf(hexStr) {
   return new Uint8Array(result).buffer;
 }
 
+function bufToHex(buf) {
+  return Array.from(new Uint8Array(buf), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 function checkType(value, type, field) {
   const optional = type.endsWith("?");
   if (optional) {
@@ -237,15 +243,70 @@ function checkValidTcbVersionHex(value, field) {
 // rather than at the next node join.
 function checkHexString(value, field, expectedBytes) {
   checkType(value, "string", field);
-  if (value !== value.toLowerCase()) {
+  if (!/^[0-9a-f]+$/.test(value)) {
     throw new Error(`${field} must be a lowercase hex string: ${value}`);
   }
-
-  // This will throw if the string contains non-hex characters
-  const buffer = hexStrToBuf(value);
-  if (buffer.byteLength != expectedBytes) {
+  if (value.length !== expectedBytes * 2) {
     throw new Error(
-      `${field} must convert to exactly ${expectedBytes} bytes, not ${buffer.byteLength}`,
+      `${field} must be exactly ${expectedBytes} bytes of hex, not ${value.length} characters`,
+    );
+  }
+}
+
+// Intel's names. A node's status is compared with them exactly.
+const tdxTcbStatuses = [
+  "UpToDate",
+  "SWHardeningNeeded",
+  "ConfigurationNeeded",
+  "ConfigurationAndSWHardeningNeeded",
+  "OutOfDate",
+  "OutOfDateConfigurationNeeded",
+  "Revoked",
+];
+
+// The fields are those that nodes read (TdxTcbPolicy in
+// include/ccf/service/tables/tdx_tcb_policy.h). A misspelt field, or a missing
+// minimum, would be read as its default and leave the platform without a floor.
+// The optional fields may be left out, but not null: nodes cannot read a null.
+function checkTdxTcbPolicy(policy, field) {
+  if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
+    throw new Error(`${field} must be an object`);
+  }
+  const fields = [
+    "minimum_tcb_evaluation_data_number",
+    "accepted_tcb_statuses",
+    "tcb_channel",
+  ];
+  for (const [name, value] of Object.entries(policy)) {
+    checkEnum(name, fields, `${field} field ${name}`);
+    if (value === null) {
+      throw new Error(`${field}.${name} must not be null`);
+    }
+  }
+
+  const minimum = policy.minimum_tcb_evaluation_data_number;
+  checkType(minimum, "integer", `${field}.minimum_tcb_evaluation_data_number`);
+  // Nodes hold it in 32 bits
+  checkBounds(
+    minimum,
+    0,
+    0xffffffff,
+    `${field}.minimum_tcb_evaluation_data_number`,
+  );
+
+  const statuses = policy.accepted_tcb_statuses ?? [];
+  checkType(statuses, "array", `${field}.accepted_tcb_statuses`);
+  for (const [i, status] of statuses.entries()) {
+    checkEnum(status, tdxTcbStatuses, `${field}.accepted_tcb_statuses[${i}]`);
+  }
+
+  // Informational: the node declares its channel, and Intel's signed
+  // collateral does not confirm it.
+  if (policy.tcb_channel !== undefined) {
+    checkEnum(
+      policy.tcb_channel,
+      ["standard", "early"],
+      `${field}.tcb_channel`,
     );
   }
 }
@@ -487,6 +548,54 @@ function setServiceCertificateValidityPeriod(validFrom, validityPeriodDays) {
   );
 }
 
+function setPQServiceCertificateValidityPeriod(validFrom, validityPeriodDays) {
+  const rawConfig =
+    ccf.kv["public:ccf.gov.service.config"].get(getSingletonKvKey());
+  if (rawConfig === undefined) {
+    throw new Error("Service configuration could not be found");
+  }
+  const serviceConfig = ccf.bufToJsonCompatible(rawConfig);
+
+  const default_validity_period_days = 365;
+  const max_allowed_cert_validity_period_days =
+    serviceConfig.maximum_service_certificate_validity_days ??
+    default_validity_period_days;
+
+  if (
+    validityPeriodDays !== undefined &&
+    validityPeriodDays > max_allowed_cert_validity_period_days
+  ) {
+    throw new Error(
+      `Validity period ${validityPeriodDays} (days) is not allowed: service max allowed is ${max_allowed_cert_validity_period_days} (days)`,
+    );
+  }
+
+  const serviceInfoTable = "public:ccf.gov.service.info";
+  const rawServiceInfo = ccf.kv[serviceInfoTable].get(getSingletonKvKey());
+  if (rawServiceInfo === undefined) {
+    throw new Error("Service info could not be found");
+  }
+  const serviceInfo = ccf.bufToJsonCompatible(rawServiceInfo);
+  if (serviceInfo.pq_cert === undefined) {
+    throw new Error("Service has no ML-DSA identity");
+  }
+
+  const renewed_pq_service_certificate =
+    ccf.network.generatePQNetworkCertificate(
+      validFrom,
+      validityPeriodDays ?? max_allowed_cert_validity_period_days,
+    );
+  if (renewed_pq_service_certificate === undefined) {
+    throw new Error("This node holds no ML-DSA service key");
+  }
+
+  serviceInfo.pq_cert = renewed_pq_service_certificate;
+  ccf.kv[serviceInfoTable].set(
+    getSingletonKvKey(),
+    ccf.jsonCompatibleToBuf(serviceInfo),
+  );
+}
+
 function setNodeCertificateValidityPeriod(
   nodeId,
   nodeInfo,
@@ -705,19 +814,7 @@ const actions = new Map([
           ccf.jsonCompatibleToBuf(member_info),
         );
 
-        const rawSignature =
-          ccf.kv["public:ccf.internal.signatures"].get(getSingletonKvKey());
-        if (rawSignature === undefined) {
-          ccf.kv["public:ccf.gov.members.acks"].set(rawMemberId);
-        } else {
-          const signature = ccf.bufToJsonCompatible(rawSignature);
-          const ack = {};
-          ack.state_digest = signature.root;
-          ccf.kv["public:ccf.gov.members.acks"].set(
-            rawMemberId,
-            ccf.jsonCompatibleToBuf(ack),
-          );
-        }
+        ccf.kv["public:ccf.gov.members.acks"].delete(rawMemberId);
       },
     ),
   ],
@@ -997,11 +1094,13 @@ const actions = new Map([
               ["readwrite", "readonly", "historical"],
               `${prefix2}.mode`,
             );
-            checkEnum(
-              info.forwarding_required,
-              ["sometimes", "always", "never"],
-              `${prefix2}.forwarding_required`,
-            );
+            if (info.forwarding_required !== undefined) {
+              checkEnum(
+                info.forwarding_required,
+                ["sometimes", "always", "never"],
+                `${prefix2}.forwarding_required`,
+              );
+            }
 
             const redirection_strategy = info.redirection_strategy;
             if (redirection_strategy !== undefined) {
@@ -1388,6 +1487,39 @@ const actions = new Map([
     ),
   ],
   [
+    "add_tdx_runtime_measurements",
+    new Action(
+      function (args) {
+        // A node joins only with an (MRTD, RTMR0, RTMR1, RTMR2) tuple registered
+        // here: RTMR0 measures what the host gives the guest before it boots,
+        // including ACPI tables, whose code the guest's kernel runs. RTMR1
+        // measures the guest kernel, RTMR2 its command line (and through it the
+        // guest image's dm-verity root hash, and any debug switch).
+        checkType(args.measurement, "string", "measurement");
+        checkHexString(args.measurement, "measurement", 48);
+        checkType(args.rtmr0, "string", "rtmr0");
+        checkHexString(args.rtmr0, "rtmr0", 48);
+        checkType(args.rtmr1, "string", "rtmr1");
+        checkHexString(args.rtmr1, "rtmr1", 48);
+        checkType(args.rtmr2, "string", "rtmr2");
+        checkHexString(args.rtmr2, "rtmr2", 48);
+      },
+      function (args, proposalId) {
+        // Validation admits lowercase hex only, the form nodes look up.
+        const key = [args.measurement, args.rtmr0, args.rtmr1, args.rtmr2].join(
+          ":",
+        );
+        ccf.kv["public:ccf.gov.nodes.tdx.runtime_measurements"].set(
+          ccf.strToBuf(key),
+          ccf.jsonCompatibleToBuf("AllowedToJoin"),
+        );
+
+        // Adding a new allowed tuple changes the semantics of any other open proposals, so invalidate them to avoid confusion or malicious vote modification
+        invalidateOtherOpenProposals(proposalId);
+      },
+    ),
+  ],
+  [
     "add_tdx_config_id",
     new Action(
       function (args) {
@@ -1399,12 +1531,14 @@ const actions = new Map([
         // is supplied it must actually hash to the claimed value. Note the
         // asymmetry with the Kata annotation, which carries a gzipped, base64
         // form: this is the document itself.
+        //
+        // Compared as lowercase hex, the form config_id is given in.
         if (args.initdata != "") {
-          const initdataDigest = ccf.bufToStr(
-            ccf.crypto.digest("SHA-384", ccf.strToBuf(args.initdata)),
+          const digest = ccf.crypto.digest(
+            "SHA-384",
+            ccf.strToBuf(args.initdata),
           );
-          const configId = ccf.bufToStr(hexStrToBuf(args.config_id));
-          if (initdataDigest != configId) {
+          if (bufToHex(digest) !== args.config_id) {
             throw new Error(
               `The hash of the initdata document does not match config id ${args.config_id}`,
             );
@@ -1427,35 +1561,13 @@ const actions = new Map([
     new Action(
       function (args) {
         // Empty fmspc is the default policy, applied to any platform model
-        // without an entry of its own.
+        // without an entry of its own. A TDX node with neither cannot join.
         checkType(args.fmspc, "string", "fmspc");
         if (args.fmspc != "") {
           checkHexString(args.fmspc, "fmspc", 6);
         }
 
-        checkType(
-          args.policy?.minimum_tcb_evaluation_data_number,
-          "integer?",
-          "policy.minimum_tcb_evaluation_data_number",
-        );
-        checkType(args.policy?.tcb_channel, "string?", "policy.tcb_channel");
-        if (
-          args.policy?.tcb_channel !== undefined &&
-          args.policy.tcb_channel !== "standard" &&
-          args.policy.tcb_channel !== "early"
-        ) {
-          throw new Error("policy.tcb_channel must be 'standard' or 'early'");
-        }
-        checkType(
-          args.policy?.accepted_tcb_statuses,
-          "array?",
-          "policy.accepted_tcb_statuses",
-        );
-        for (const [i, status] of (
-          args.policy?.accepted_tcb_statuses ?? []
-        ).entries()) {
-          checkType(status, "string", `policy.accepted_tcb_statuses[${i}]`);
-        }
+        checkTdxTcbPolicy(args.policy, "policy");
       },
       function (args, proposalId) {
         ccf.kv["public:ccf.gov.nodes.tdx.tcb_policies"].set(
@@ -1489,6 +1601,25 @@ const actions = new Map([
       function (args) {
         ccf.kv["public:ccf.gov.nodes.tdx.measurements"].delete(
           ccf.strToBuf(args.measurement),
+        );
+      },
+    ),
+  ],
+  [
+    "remove_tdx_runtime_measurements",
+    new Action(
+      function (args) {
+        checkHexString(args.measurement, "measurement", 48);
+        checkHexString(args.rtmr0, "rtmr0", 48);
+        checkHexString(args.rtmr1, "rtmr1", 48);
+        checkHexString(args.rtmr2, "rtmr2", 48);
+      },
+      function (args) {
+        const key = [args.measurement, args.rtmr0, args.rtmr1, args.rtmr2].join(
+          ":",
+        );
+        ccf.kv["public:ccf.gov.nodes.tdx.runtime_measurements"].delete(
+          ccf.strToBuf(key),
         );
       },
     ),
@@ -1852,6 +1983,33 @@ const actions = new Map([
       },
       function (args) {
         setServiceCertificateValidityPeriod(
+          args.valid_from,
+          args.validity_period_days,
+        );
+      },
+    ),
+  ],
+  [
+    "set_pq_service_certificate_validity",
+    new Action(
+      function (args) {
+        checkType(args.valid_from, "string", "valid_from");
+        if (args.validity_period_days !== undefined) {
+          checkType(
+            args.validity_period_days,
+            "integer",
+            "validity_period_days",
+          );
+          checkBounds(
+            args.validity_period_days,
+            1,
+            null,
+            "validity_period_days",
+          );
+        }
+      },
+      function (args) {
+        setPQServiceCertificateValidityPeriod(
           args.valid_from,
           args.validity_period_days,
         );

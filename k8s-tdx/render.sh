@@ -1,4 +1,7 @@
-#!/usr/bin/env bash
+#!/bin/bash
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the Apache 2.0 License.
+#
 # Render the manifest for a single CCF node running as Platform::TDX inside a
 # Kata Confidential Containers Trust Domain.
 #
@@ -20,7 +23,7 @@ REGISTRY_CA=${REGISTRY_CA:-/etc/docker/certs.d/$REGISTRY/ca.crt}
 # falling back to -k. Also works around `kubectl port-forward`, which cannot
 # reach a Kata pod: it dials localhost in the *host* netns while the listener
 # lives inside the guest VM.
-CLUSTER_IP=${CLUSTER_IP:-10.43.22.61}
+CLUSTER_IP=${CLUSTER_IP:?set CLUSTER_IP to an unused ClusterIP address, the one in node-config.json}
 
 # The TDX runtime class pulls the image *inside* the guest, so the guest has to
 # trust the cluster registry's self-signed CA. initdata is the only channel into

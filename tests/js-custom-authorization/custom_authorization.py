@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from functools import partial
 from http import HTTPStatus
 
+import infra.clients
 import infra.e2e_args
 import infra.net
 import infra.network
@@ -76,10 +77,10 @@ def temporary_js_limits(network, primary, **kwargs):
         **temp_kwargs,
     )
 
-    yield
-
-    # Restore defaults
-    network.consortium.set_js_runtime_options(primary, **default_kwargs)
+    try:
+        yield
+    finally:
+        network.consortium.set_js_runtime_options(primary, **default_kwargs)
 
 
 def set_issuer_with_a_key(primary, network, issuer, kid, constraint):
@@ -306,6 +307,55 @@ def test_execution_time_limit(network, args):
     return network
 
 
+@reqs.description("Test execution time limit in nested and response JS")
+def test_execution_time_limit_across_request(network, args):
+    primary, _ = network.find_nodes()
+
+    with temporary_js_limits(
+        network, primary, max_execution_time_ms=30
+    ), primary.client("user0") as c:
+        for path in (
+            "nested_eval",
+            "nested_function",
+            "response_body_getter",
+            "response_headers_getter",
+            "response_header_value_getter",
+            "response_headers_proxy",
+            "response_status_code_getter",
+        ):
+            r = c.post(f"/app/{path}")
+            assert r.status_code == http.HTTPStatus.INTERNAL_SERVER_ERROR, r
+            message = r.body.json()["error"]["message"]
+            assert message == "Operation took too long to complete.", message
+
+    return network
+
+
+@reqs.description("Test regular exceptions are not masked by the timeout message")
+def test_response_exception_message(network, args):
+    primary, _ = network.find_nodes()
+
+    # Each of these raises an ordinary Error, well within the execution time
+    # limit. The reported message must describe the actual failure, and must
+    # never be the timeout message.
+    cases = {
+        "handler_throws": "Exception thrown while executing.",
+        "response_getter_throws": (
+            "Invalid endpoint function return value (error reading body)."
+        ),
+    }
+
+    with primary.client("user0") as c:
+        for path, expected in cases.items():
+            r = c.post(f"/app/{path}")
+            assert r.status_code == http.HTTPStatus.INTERNAL_SERVER_ERROR, r
+            message = r.body.json()["error"]["message"]
+            assert message != "Operation took too long to complete.", message
+            assert message == expected, message
+
+    return network
+
+
 def run_limits(args):
     with infra.network.network(
         args.nodes, args.binary_dir, args.debug_nodes, pdb=args.pdb
@@ -314,6 +364,8 @@ def run_limits(args):
         network = test_stack_size_limit(network, args)
         network = test_heap_size_limit(network, args)
         network = test_execution_time_limit(network, args)
+        network = test_execution_time_limit_across_request(network, args)
+        network = test_response_exception_message(network, args)
 
 
 @reqs.description("Cert authentication")
@@ -877,7 +929,7 @@ def test_accept_header(network, args):
 
         r = c.get(
             "/node/commit",
-            headers={"accept": "text/html;q=0.9,image/jpeg;video/mpeg;q=0.8"},
+            headers={"accept": "text/html;q=0.9,image/jpeg,video/mpeg;q=0.8"},
         )
         assert r.status_code == http.HTTPStatus.NOT_ACCEPTABLE.value
 
@@ -893,18 +945,55 @@ def test_accept_header(network, args):
 
         r = c.get(
             "/node/commit",
-            headers={"accept": "text/html;q=0.9,image/jpeg;video/mpeg;q=0.8,*/*;q=0.1"},
+            headers={"accept": "text/html;q=0.9,image/jpeg,video/mpeg;q=0.8,*/*;q=0.1"},
         )
         assert r.status_code == http.HTTPStatus.OK.value
 
         r = c.get(
             "/node/commit",
             headers={
-                "accept": "text/html;q=0.9,image/jpeg;video/mpeg;q=0.8,application/json;q=0.1"
+                "accept": "text/html;q=0.9,image/jpeg,video/mpeg;q=0.8,application/json;q=0.1"
             },
         )
         assert r.status_code == http.HTTPStatus.OK.value
         assert r.headers["content-type"] == "application/json"
+
+        # Quality-values must follow RFC 9110's qvalue grammar, and malformed
+        # headers are rejected
+        for header in (
+            "application/json;q=",
+            "application/json;q=nan",
+            "application/json;q=-1",
+            "application/json;q=1.5",
+            "application/json;q=0.5x",
+            "application/json;q=0.3333",
+            "application/json;q=0.5;q=0.2",
+            "*/json",
+            'text/plain;note="unterminated',
+            "image/jpeg;video/mpeg;q=0.8",
+        ):
+            r = c.get("/node/commit", headers={"accept": header})
+            assert r.status_code == http.HTTPStatus.BAD_REQUEST.value, header
+
+        # Many entries mixing wildcard and specific types are sorted safely
+        r = c.get(
+            "/node/commit",
+            headers={
+                "accept": "b/c,*/*,b/a,c/*,a/*,b/c,*/*,b/a,c/*,a/a,a/*,a/c,b/c,*/*,b/a,*/*,c/*,b/*,b/c,a/c,b/b"
+            },
+        )
+        assert r.status_code == http.HTTPStatus.OK.value
+
+        # Quoted parameter values (including escaped spaces) and media-type
+        # parameters do not prevent matching application/json
+        for header in (
+            'application/ld+json;profile="https://example.org/p;q=1", application/json',
+            'text/plain;note="a\\ ",application/json',
+            "Application/JSON; charset=utf-8; Q=0.9",
+        ):
+            r = c.get("/node/commit", headers={"accept": header})
+            assert r.status_code == http.HTTPStatus.OK.value, header
+            assert r.headers["content-type"] == "application/json"
 
     return network
 
@@ -1092,22 +1181,17 @@ def test_datetime_api(network, args):
 
     with primary.client() as c:
         r = c.get("/time_now")
-        local_time = datetime.datetime.now(datetime.timezone.utc)
+        local_time = datetime.datetime.now(datetime.UTC)
         assert r.status_code == http.HTTPStatus.OK, r
         body = r.body.json()
 
-        # Python datetime "ISO" doesn't parse Z suffix, so replace it
-        definitely_now = body["definitely_now"].replace("Z", "+00:00")
-        definitely_1970 = body["definitely_1970"].replace("Z", "+00:00")
+        definitely_now = body["definitely_now"]
+        definitely_1970 = body["definitely_1970"]
 
         # Assume less than 5ms of execution time between grabbing timestamps, and confirm that untrustedDateTime has no effect
         service_time = datetime.datetime.fromisoformat(definitely_now)
-        untrusted_on = datetime.datetime.fromisoformat(
-            body["untrusted_on"].replace("Z", "+00:00")
-        )
-        untrusted_off = datetime.datetime.fromisoformat(
-            body["untrusted_off"].replace("Z", "+00:00")
-        )
+        untrusted_on = datetime.datetime.fromisoformat(body["untrusted_on"])
+        untrusted_off = datetime.datetime.fromisoformat(body["untrusted_off"])
         diff = (untrusted_on - service_time).total_seconds()
         assert diff < 0.005, diff
         diff = (untrusted_off - untrusted_on).total_seconds()
@@ -1117,7 +1201,7 @@ def test_datetime_api(network, args):
         diff = (local_time - service_time).total_seconds()
         assert abs(diff) < 1, diff
 
-        local_epoch_start = datetime.datetime.fromtimestamp(0, datetime.timezone.utc)
+        local_epoch_start = datetime.datetime.fromtimestamp(0, datetime.UTC)
         service_epoch_start = datetime.datetime.fromisoformat(definitely_1970)
         assert local_epoch_start == service_epoch_start, service_epoch_start
     return network
@@ -1196,9 +1280,9 @@ def test_reused_interpreter_behaviour(network, args):
     primary, _ = network.find_nodes()
 
     def timed(fn):
-        start = datetime.datetime.now(datetime.timezone.utc)
+        start = datetime.datetime.now(datetime.UTC)
         result = fn()
-        end = datetime.datetime.now(datetime.timezone.utc)
+        end = datetime.datetime.now(datetime.UTC)
         duration = (end - start).total_seconds()
         LOG.debug(f"({duration:.2f}s)")
         return duration, result
@@ -1377,6 +1461,45 @@ def test_caching_of_kv_handles(network, args):
     return network
 
 
+@reqs.description("Historical state remains available through response conversion")
+def test_historical_response_conversion(network, args):
+    primary, _ = network.find_nodes()
+    with primary.client() as c:
+        writes = []
+        for _ in range(2):
+            r = c.post("/app/increment")
+            assert r.status_code == http.HTTPStatus.OK, r
+            c.wait_for_commit(r)
+            writes.append(r)
+
+        for write in writes:
+            expected_value = write.body.json()["value"]
+            for path in ("/app/historical", f"/app/historical/range/{write.seqno}"):
+                headers = {
+                    infra.clients.CCF_TX_ID_HEADER: f"{write.view}.{write.seqno}"
+                }
+                timeout = time.time() + 10
+                while True:
+                    r = c.get(path, headers=headers)
+                    if r.status_code != http.HTTPStatus.ACCEPTED:
+                        break
+                    assert time.time() < timeout, r
+                    time.sleep(0.1)
+
+                assert r.status_code == http.HTTPStatus.OK, r
+                assert r.body.json() == {"value": expected_value}, r
+                assert r.headers["x-historical-value"] == str(expected_value), r
+
+                for fail in ("body", "json"):
+                    r = c.get(path, headers={**headers, "x-throw": fail})
+                    assert r.status_code == http.HTTPStatus.INTERNAL_SERVER_ERROR, r
+                    r = c.get(path, headers=headers)
+                    assert r.status_code == http.HTTPStatus.OK, r
+                    assert r.body.json() == {"value": expected_value}, r
+
+    return network
+
+
 def test_caching_of_app_code(network, args):
     primary, backups = network.find_nodes()
     LOG.info(
@@ -1420,6 +1543,7 @@ def run_interpreter_reuse(args):
 
         network = test_reused_interpreter_behaviour(network, args)
         network = test_caching_of_kv_handles(network, args)
+        network = test_historical_response_conversion(network, args)
         network = test_caching_of_app_code(network, args)
 
 

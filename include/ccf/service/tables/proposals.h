@@ -6,6 +6,7 @@
 #include "ccf/service/map.h"
 
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ccf
@@ -41,6 +42,7 @@ namespace ccf
 }
 
 FMT_BEGIN_NAMESPACE
+
 template <>
 struct formatter<ccf::ProposalState>
 {
@@ -82,10 +84,11 @@ struct formatter<ccf::ProposalState>
       }
       default:
       {
-        throw std::logic_error(fmt::format(
-          "Unknown proposal state {}", static_cast<uint8_t>(state)));
+        throw std::logic_error(
+          fmt::format("Unknown proposal state {}", std::to_underlying(state)));
       }
     }
   }
 };
+
 FMT_END_NAMESPACE

@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![forbid(unsafe_code)]
+#![doc(test(attr(deny(warnings), allow(dead_code))))]
+
 //! ACI/UVM endorsement verification.
 //!
 //! This crate verifies an ACI COSE_Sign1 endorsement against a verified
@@ -12,6 +15,9 @@
 //! 2. Verify the UVM endorsement COSE, its `x5chain`, and its `did:x509` root.
 //! 3. Bind the two verified artifacts by checking that the UVM launch
 //!    measurement matches the attestation report measurement.
+//!
+//! The UVM endorsement is parsed before anything authenticates it, and its
+//! size is unchecked: bound untrusted input before calling.
 //!
 
 mod didx509;
@@ -25,11 +31,12 @@ use crypto::CertificateBackend;
 use crypto::{AsyncCryptoBackend, AsyncKeyBackend};
 #[cfg(sync_crypto)]
 use crypto::{CryptoBackend, KeyBackend};
+use std::collections::BTreeSet;
 
 #[cfg(sync_crypto)]
-use didx509::verify_didx509_root;
+use didx509::verify_didx509;
 #[cfg(async_crypto)]
-use didx509::verify_didx509_root_async;
+use didx509::verify_didx509_async;
 use parse::{parse_attestation, parse_x5chain_certs, required_bstr, required_int, required_text};
 
 pub use attestation::snp;
@@ -129,12 +136,13 @@ pub mod synchronous {
     /// Verify an ACI/UVM endorsement independently of the attestation report.
     ///
     /// This verifies the COSE_Sign1 signature, the `x5chain`, and that the
-    /// chain root matches `trusted_didx509`.
-    pub fn verify_uvm_endorsement(
-        uvm_endorsement: &[u8],
+    /// issuer, chain root, and leaf EKU match `trusted_didx509`. The endorsement size is
+    /// unchecked: bound untrusted input before calling.
+    pub fn verify_uvm_endorsement<'a>(
+        uvm_endorsement: &'a [u8],
         trusted_didx509: &str,
-    ) -> Result<CborValue, AciError> {
-        let parsed = CborValue::from_bytes(uvm_endorsement).map_err(AciError::Cose)?;
+    ) -> Result<CborValue<'a>, AciError> {
+        let parsed = CborValue::parse_nondet(uvm_endorsement).map_err(AciError::Cose)?;
         let sign1 = cose::cose_sign1(&parsed).map_err(AciError::Cose)?;
         // sign1 fields
         let protected = required_bstr(sign1.array_at(0).map_err(AciError::Cose)?, "protected")?;
@@ -142,7 +150,7 @@ pub mod synchronous {
         let payload = required_bstr(sign1.array_at(2).map_err(AciError::Cose)?, "payload")?;
         let signature = required_bstr(sign1.array_at(3).map_err(AciError::Cose)?, "signature")?;
 
-        let protected_header = CborValue::from_bytes(&protected).map_err(AciError::Cose)?;
+        let protected_header = CborValue::parse_nondet(&protected).map_err(AciError::Cose)?;
         let x5chain = parse::parse_x5chain(
             protected_header
                 .map_at_int(cose::COSE_HEADER_X5CHAIN)
@@ -166,7 +174,7 @@ pub mod synchronous {
                     protected_header.map_at_str("iss").map_err(AciError::Cose)?,
                     "iss",
                 )?;
-                verify_didx509_root(trusted_didx509, &issuer, &x5chain)?;
+                verify_didx509(trusted_didx509, &issuer, &x5chain)?;
 
                 let signing_time = protected_header
                     .map_at_str("signingtime")
@@ -195,7 +203,7 @@ pub mod synchronous {
                         .map_err(AciError::Cose)?,
                     "CWT iss",
                 )?;
-                verify_didx509_root(trusted_didx509, &issuer, &x5chain)?;
+                verify_didx509(trusted_didx509, &issuer, &x5chain)?;
 
                 let signing_time = cwt_claims
                     .map_at_int(cose::CWT_CLAIMS_IAT)
@@ -261,7 +269,7 @@ pub mod synchronous {
         attestation: AttestationReport,
         minimum_tcb: Vec<(snp::Cpuid, TcbVersionRaw)>,
         trusted_caci_execution_policy: Vec<[u8; SNP_HOST_DATA_LEN]>,
-        uvm_endorsement: &CborValue,
+        uvm_endorsement: &CborValue<'_>,
         uvm_feed: &str,
         minimum_svn: u64,
     ) -> Result<[u8; SNP_REPORT_DATA_LEN], AciError> {
@@ -356,14 +364,16 @@ pub mod asynchronous {
     /// Verify an ACI/UVM endorsement independently of the attestation report.
     ///
     /// This verifies the COSE_Sign1 signature, the `x5chain`, and that the
-    /// chain root matches `trusted_didx509`. This is stage 2 of the ACI flow;
+    /// issuer, chain root, and leaf EKU match `trusted_didx509`. This is stage 2 of the ACI flow;
     /// call [`verify_caci_attestation`] afterwards to bind the UVM
     /// endorsement to the verified attestation report and relying-party policy.
-    pub async fn verify_uvm_endorsement(
-        uvm_endorsement: &[u8],
+    /// The endorsement size is unchecked: bound untrusted input before
+    /// calling.
+    pub async fn verify_uvm_endorsement<'a>(
+        uvm_endorsement: &'a [u8],
         trusted_didx509: &str,
-    ) -> Result<CborValue, AciError> {
-        let parsed = CborValue::from_bytes(uvm_endorsement).map_err(AciError::Cose)?;
+    ) -> Result<CborValue<'a>, AciError> {
+        let parsed = CborValue::parse_nondet(uvm_endorsement).map_err(AciError::Cose)?;
         let sign1 = cose::cose_sign1(&parsed).map_err(AciError::Cose)?;
         // Sign1 fields
         let protected = required_bstr(sign1.array_at(0).map_err(AciError::Cose)?, "protected")?;
@@ -371,7 +381,7 @@ pub mod asynchronous {
         let payload = required_bstr(sign1.array_at(2).map_err(AciError::Cose)?, "payload")?;
         let signature = required_bstr(sign1.array_at(3).map_err(AciError::Cose)?, "signature")?;
 
-        let protected_header = CborValue::from_bytes(&protected).map_err(AciError::Cose)?;
+        let protected_header = CborValue::parse_nondet(&protected).map_err(AciError::Cose)?;
         let x5chain = parse::parse_x5chain(
             protected_header
                 .map_at_int(cose::COSE_HEADER_X5CHAIN)
@@ -394,7 +404,7 @@ pub mod asynchronous {
                     protected_header.map_at_str("iss").map_err(AciError::Cose)?,
                     "iss",
                 )?;
-                verify_didx509_root_async(trusted_didx509, &issuer, &x5chain).await?;
+                verify_didx509_async(trusted_didx509, &issuer, &x5chain).await?;
 
                 let signing_time = protected_header
                     .map_at_str("signingtime")
@@ -424,7 +434,7 @@ pub mod asynchronous {
                         .map_err(AciError::Cose)?,
                     "CWT iss",
                 )?;
-                verify_didx509_root_async(trusted_didx509, &issuer, &x5chain).await?;
+                verify_didx509_async(trusted_didx509, &issuer, &x5chain).await?;
 
                 let signing_time = cwt_claims
                     .map_at_int(cose::CWT_CLAIMS_IAT)
@@ -494,7 +504,7 @@ pub mod asynchronous {
         attestation: AttestationReport,
         minimum_tcb: Vec<(snp::Cpuid, TcbVersionRaw)>,
         trusted_caci_execution_policy: Vec<[u8; SNP_HOST_DATA_LEN]>,
-        uvm_endorsement: &CborValue,
+        uvm_endorsement: &CborValue<'_>,
         uvm_feed: &str,
         minimum_svn: u64,
     ) -> Result<[u8; SNP_REPORT_DATA_LEN], AciError> {
@@ -513,10 +523,20 @@ fn verify_caci_attestation_impl(
     attestation: AttestationReport,
     minimum_tcb: Vec<(snp::Cpuid, TcbVersionRaw)>,
     trusted_caci_execution_policy: Vec<[u8; SNP_HOST_DATA_LEN]>,
-    uvm_endorsement: &CborValue,
+    uvm_endorsement: &CborValue<'_>,
     uvm_feed: &str,
     minimum_svn: u64,
 ) -> Result<[u8; SNP_REPORT_DATA_LEN], AciError> {
+    let mut minimum_tcb_cpuids = BTreeSet::new();
+    for (cpuid, _) in &minimum_tcb {
+        if !minimum_tcb_cpuids.insert(cpuid.0) {
+            return Err(AciError::Policy(format!(
+                "duplicate minimum TCB CPUID 0x{}",
+                cpuid.hex_str()
+            )));
+        }
+    }
+
     if attestation.policy().debug() {
         return Err(AciError::Policy(
             "SNP guest policy allows debug mode".to_string(),
@@ -543,7 +563,10 @@ fn verify_caci_attestation_impl(
             }
             let minimum_tcb = TcbVersionForGeneration::new(*minimum_tcb, generation);
             let reported_tcb = TcbVersionForGeneration::new(attestation.reported_tcb, generation);
-            if !(minimum_tcb <= reported_tcb) {
+            if !matches!(
+                minimum_tcb.partial_cmp(&reported_tcb),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            ) {
                 return Err(AciError::Policy(format!(
                     "SNP reported TCB {:?} for generation {} is below trusted minimum {:?}",
                     attestation.reported_tcb, generation, minimum_tcb.tcb
@@ -555,7 +578,7 @@ fn verify_caci_attestation_impl(
     let sign1 = cose::cose_sign1(uvm_endorsement).map_err(AciError::Cose)?;
     let payload = parse::cose_payload(sign1)?;
     let protected = required_bstr(sign1.array_at(0).map_err(AciError::Cose)?, "protected")?;
-    let protected_header = CborValue::from_bytes(&protected).map_err(AciError::Cose)?;
+    let protected_header = CborValue::parse_nondet(&protected).map_err(AciError::Cose)?;
 
     let content_type = protected_header
         .map_at_int(cose::COSE_HEADER_CONTENT_TYPE)

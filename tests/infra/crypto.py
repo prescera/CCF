@@ -138,7 +138,7 @@ def generate_cert(
     if issuer_cn is None:
         issuer_cn = cn
     if valid_from is None:
-        valid_from = datetime.datetime.now(datetime.timezone.utc)
+        valid_from = datetime.datetime.now(datetime.UTC)
     priv = load_pem_private_key(priv_key_pem.encode("ascii"), None, default_backend())
     pub = priv.public_key()
     issuer_priv = load_pem_private_key(
@@ -293,7 +293,12 @@ def verify_signature(algorithm: dict, signature: bytes, data: bytes, key_pub_pem
             hashes.SHA256(),
         )
     elif isinstance(key_pub, ec.EllipticCurvePublicKey):
-        if algorithm["hash"] != "SHA-256":
+        ec_hashes = {
+            "SHA-256": hashes.SHA256,
+            "SHA-384": hashes.SHA384,
+            "SHA-512": hashes.SHA512,
+        }
+        if algorithm["hash"] not in ec_hashes:
             raise ValueError("Unsupported hash algorithm")
         encoding = algorithm.get("encoding", "ieee-p1363")
         if encoding == "der":
@@ -302,7 +307,7 @@ def verify_signature(algorithm: dict, signature: bytes, data: bytes, key_pub_pem
             signature = convert_ecdsa_signature_from_p1363_der(signature)
         else:
             raise ValueError(f"Unknown encoding: {encoding}")
-        key_pub.verify(signature, data, ec.ECDSA(hashes.SHA256()))
+        key_pub.verify(signature, data, ec.ECDSA(ec_hashes[algorithm["hash"]]()))
     elif isinstance(key_pub, ed25519.Ed25519PublicKey):
         return key_pub.verify(signature, data)
     else:
@@ -408,7 +413,7 @@ def create_signed_statement(
     will be reused so that the issuer DID is stable across calls.
     """
 
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     validity = datetime.timedelta(days=10)
 
     # Generate or reuse CA key and self-signed cert
@@ -522,7 +527,7 @@ def create_signed_statement(
         1: -7,  # alg: ES256
         3: "application/octet-stream",  # content_type
         33: [leaf_der, ca_der],  # x5chain
-        15: cwt_claims,
+        int(cwt.COSEHeaders.CWT_CLAIMS): cwt_claims,
     }
 
     leaf_key_pem = leaf_key.private_bytes(

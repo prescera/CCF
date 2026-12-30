@@ -4,6 +4,7 @@
 
 #include "ccf/crypto/pem.h"
 #include "ccf/kv/value.h"
+#include "service/tables/identity_types.h"
 
 #include <string>
 #include <vector>
@@ -33,6 +34,8 @@ namespace ccf
     /// Pointer to the previous CoseEndorsement entry. Only present for previous
     /// service endorsements, self-endorsed services must not have this set.
     std::optional<ccf::kv::Version> previous_version;
+
+    bool operator==(const CoseEndorsement&) const = default;
   };
 
   DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(CoseEndorsement);
@@ -41,7 +44,8 @@ namespace ccf
   DECLARE_JSON_OPTIONAL_FIELDS(
     CoseEndorsement, previous_version, endorsement_epoch_end);
 
-  using PreviousServiceIdentityEndorsement = ServiceValue<CoseEndorsement>;
+  using PreviousServiceIdentityEndorsement =
+    ServiceMap<IdentityType, CoseEndorsement>;
 
   namespace Tables
   {

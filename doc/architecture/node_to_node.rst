@@ -1,17 +1,69 @@
 Node-to-Node Channels
 =====================
 
-CCF nodes communicate over channels which terminate in each node’s enclave. Channels are used for two purposes:
+CCF nodes communicate over authenticated channels whose cryptographic endpoints are inside each node's TEE.
+Channels are used for two purposes:
 
 - Sending integrity-protected consensus headers for ledger replication from the primary to backup nodes, or from a candidate node to other replicas during an election.
 - Forwarding encrypted client requests from backups to the primary node for execution.
 
-.. note:: CCF does not use TLS for node-to-node channels for efficiency reasons:
+Opt-in TLS Transport
+~~~~~~~~~~~~~~~~~~~~
 
-    - The ledger entries to be replicated between nodes are encrypted with the ledger key (AES GCM) and we want to avoid having to encrypt them again once per backup.
-    - Headers sent between nodes only contain consensus information that is not confidential and does not need to be encrypted.
+CCF supports mutually authenticated TLS 1.3 alongside its legacy channel protocol.
+Configure ``network.node_to_node_tls_interface`` to enable the TLS listener and outbound TLS.
+Recorded node metadata selects the transport for new connections: a pair uses TLS when the local configuration enables it and the peer advertises a TLS endpoint; otherwise it uses legacy channels.
+The bridge retains that registration for the lifetime of the node pair, including across connection expiry and reconnects.
+Repeated registration must agree with the original endpoint and transport.
+A TLS connection failure never triggers a downgrade to legacy.
+Each send takes one snapshot of transport selection; only an unselected TLS transport permits legacy dispatch.
+The existing ``network.node_to_node_interface`` remains required in this bridge release.
+See :doc:`/operations/configuration` for configuration and :doc:`/releases/migration_7_x_to_8_x` for upgrade preparation.
 
-Each channel has a corresponding TCP socket opened on the node's untrusted host. Outgoing channels (i.e. those initiated by the local node) are responsible for the lifetime of a client connection on the host, while incoming channels are created when a peer first contact the local node on its well-known node-to-node interface.
+TLS authenticates existing service-endorsed node certificates, binds the peer node ID to the certificate's public key, and deliberately ignores certificate expiry as legacy channels do.
+Peers use the existing SHA-256 node IDs.
+Certificate renewal with unchanged keys updates future handshakes without reconnecting established streams.
+Consensus receives authenticated, normalized headers and ledger payloads only after TLS admission.
+Ledger encryption and integrity checks remain independent and unchanged.
+AppendEntries frames are assembled, including ledger bytes, on the ledger-mutation lane after the preceding ledger writes.
+Both transports use :ccf_repo:`send_node_frame </src/host/node_frame.h>` for this ordering and assembly; it is independent of the legacy socket implementation.
+
+The temporary :ccf_repo:`NodeChannelBridge </src/node/node_channel_bridge.h>` and :ccf_repo:`NodeTransportBridge </src/host/node_transport_bridge.h>` adapt the two backends during migration and are intended for removal with legacy interoperability.
+:ccf_repo:`Bridge tests </tests/n2n_transport_bridge.py>` cover legacy-only and mixed networks, while :ccf_repo:`TLS tests </tests/n2n_tls.py>` retain the all-TLS lifecycle coverage.
+
+Consensus and forwarded requests/responses use separate TLS connections on one listener.
+ALPN identifiers ``ccf-consensus/1`` and ``ccf-forwarding/1`` distinguish their protocols; other or absent ALPN is rejected.
+Each peer pair uses one duplex stream per purpose, allowing replies to authenticated unknown peers before their endpoint metadata has replicated.
+When both nodes dial, competing connections keep the connection initiated by the lower SHA-256 public-key ID, regardless of connection age.
+The losing connection is closed without flushing queued output; its pending sends and late assembled frames are discarded, and subsequent sends use the surviving stream.
+There is no ordering between forwarding and consensus streams.
+Forwarding remains supported without a separate enablement flag.
+
+The shared :doc:`tls_internals` engine enforces the TLS 1.3 AES-GCM sending-key policy.
+If blocked control output aborts a connection, later sends establish a fresh authenticated connection.
+Consensus retries replication through its existing protocol; forwarded calls are never automatically replayed and may return the existing forwarding timeout.
+Idle streams expire after four election timeouts.
+If a peer has not yet detected a connection's closure, a rejected reconnect can retry after the old connection closes or expires.
+
+This transport connects trusted service nodes; operators must restrict network access to the node-to-node ports to those nodes.
+Its resource policy aims for parity with legacy channels, not general-purpose listener or memory-exhaustion protection.
+While establishing each outgoing TLS stream, the owner retains only the latest consensus message or up to ten forwarded messages in arrival order.
+Additional forwarding sends report failure to the caller.
+Ledger frame assembly is deferred until the stream is authenticated, so replaced consensus messages do not trigger ledger reads.
+The transport serializes submission of frame assembly under its mutex, including pending sends at authentication, so newer sends cannot overtake previously accepted work.
+Failed establishment discards queued messages rather than replaying them on another connection.
+Once established, streams use the shared engine's existing buffering and backpressure without an aggregate memory budget.
+The configured ``node_to_node.max_message_size`` still limits individual incoming frames; vector capacity reuse and memory use with slow established peers are not given stronger guarantees than the legacy transport.
+Invalid frames force the stream closed without flushing pending output.
+
+Legacy Channels
+~~~~~~~~~~~~~~~
+
+The remaining sections describe the legacy protocol.
+Legacy headers contain consensus information that is integrity protected but not encrypted; replicated ledger entries are independently encrypted with the ledger key.
+Each legacy channel has a corresponding TCP socket, managed by the node's I/O layer (see :doc:`tcp_internals`).
+The network and host infrastructure are untrusted, so legacy channels rely on their own cryptographic protection rather than on the transport.
+Outgoing channels (i.e. those initiated by the local node) are responsible for the lifetime of an outgoing TCP connection, while incoming channels are created when a peer first contacts the local node on its well-known node-to-node interface.
 
 
 Channel Establishment Protocol
@@ -26,6 +78,7 @@ Encryption keys are automatically refreshed periodically (in line with https://d
 The following diagram shows how this key-exchange protocol executes when a new node is added to the network, with the contents of each message.
 
 .. mermaid::
+    :config: {sequence: {width: 280}}
 
     sequenceDiagram
         participant Primary as Primary (P)
@@ -35,28 +88,28 @@ The following diagram shows how this key-exchange protocol executes when a new n
         Note over Primary: Consortium trusts backup
         Primary-->>+Backup: Service identity S = {S_priv, S_pub} over TLS
 
-        Primary->>+Backup: key_exchange_init: {P's public key share} <br> signed with P's node cert (endorsed by S)
+        Primary->>+Backup: key_exchange_init: {P's public key share} signed with P's node cert (endorsed by S)
 
-        Note over Backup: Verifies endorsement of P's cert with S_pub <br> Verifies signature with P's cert
+        Note over Backup: Verifies endorsement of P's cert with S_pub Verifies signature with P's cert
 
-        Backup->>+Primary: key_exchange_response: {B's public key share + P's public key share}  <br>  signed with B's node cert (endorsed by S)
+        Backup->>+Primary: key_exchange_response: {B's public key share + P's public key share} signed with B's node cert (endorsed by S)
 
-        Note over Primary: Verifies endorsement of B's cert with S_pub <br> verifies signature with B's cert
+        Note over Primary: Verifies endorsement of B's cert with S_pub verifies signature with B's cert
 
         Note over Primary: Derives channel send and recv keys from shared secret
 
-        Primary->>+Backup: key_exchange_final: {P's public key share + B's public key share}  <br> signed with P's node cert (endorsed by S)
+        Primary->>+Backup: key_exchange_final: {P's public key share + B's public key share} signed with P's node cert (endorsed by S)
 
-        Note over Backup: Verifies endorsement of P's cert with S_pub <br> Verifies signature with P's cert
+        Note over Backup: Verifies endorsement of P's cert with S_pub Verifies signature with P's cert
 
         Note over Backup: Derives channel send and recv keys from shared secret
 
         Note over Primary, Backup: Node-to-node channel between P and B is now established
 
-        Primary->>+Backup: Consensus headers message (e.g. replication) <br> (integrity protected with channel key)
+        Primary->>+Backup: Consensus headers message (e.g. replication) (integrity protected with channel key)
         Backup->>+Primary: Consensus headers response
 
-        Backup->>+Primary: Forwarded client HTTP request <br> (encrypted with channel key)
+        Backup->>+Primary: Forwarded client HTTP request (encrypted with channel key)
         Primary->>+Backup: Forwarded client HTTP response
 
 This diagram shows the state machine for a channel on each node, with the messages that trigger each transition.

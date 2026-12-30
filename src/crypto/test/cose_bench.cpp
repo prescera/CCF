@@ -1,10 +1,13 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the Apache 2.0 License.
 
-#include "cose/cose_rs_ffi.h"
-#include "crypto/cbor.h"
+#include "ccf/crypto/cose_verifier.h"
+#include "crypto/cbor_helpers.h"
+#include "crypto/cbor_tags.h"
 #include "crypto/cose.h"
 #include "crypto/openssl/ec_key_pair.h"
+
+#include <tav/cbor.hpp>
 
 #define PICOBENCH_UNIQUE_SYM_SUFFIX __COUNTER__
 #define PICOBENCH_IMPLEMENT_WITH_MAIN
@@ -65,30 +68,30 @@ struct CoseSign1Components
 
 static CoseSign1Components decompose(const std::vector<uint8_t>& envelope)
 {
-  using namespace ccf::cbor;
-  auto cose = parse(envelope);
-  const auto& env = cose->tag_at(ccf::cbor::tag::COSE_SIGN_1);
-  auto phdr = env->array_at(0)->as_bytes();
+  using namespace tav::cbor;
+  auto cose = nondet_parse(envelope);
+  const auto& env = cose.tag_at(ccf::cbor::tag::COSE_SIGN_1);
+  auto phdr = env.array_at(0).as_bytes();
 
   std::optional<std::span<const uint8_t>> payload;
   try
   {
-    payload = env->array_at(2)->as_bytes();
+    payload = env.array_at(2).as_bytes();
   }
-  catch (const CBORDecodeError&)
+  catch (const tav::Exception&)
   {
-    if (env->array_at(2)->as_simple() != ccf::cbor::SimpleValue::Null)
+    if (env.array_at(2).as_simple() != tav::cbor::SimpleValue::Null)
     {
       throw;
     }
   }
 
-  auto sig = env->array_at(3)->as_bytes();
+  auto sig = env.array_at(3).as_bytes();
 
-  auto phdr_parsed = parse({phdr.data(), phdr.size()});
+  auto phdr_parsed = nondet_parse({phdr.data(), phdr.size()});
   auto alg =
-    phdr_parsed->map_at(ccf::cbor::make_signed(ccf::cose::header::iana::ALG))
-      ->as_signed();
+    phdr_parsed.map_at(tav::cbor::make_signed(ccf::cose::header::iana::ALG))
+      .as_signed();
 
   return {phdr, payload, sig, alg};
 }
@@ -97,33 +100,20 @@ template <CurveID Curve, size_t PayloadSize>
 static void benchmark_cose_sign(picobench::state& s)
 {
   ECKeyPair_OpenSSL kp(Curve);
-  auto priv_der = kp.private_key_der();
-  CoseBuffer key_err;
-  auto cose_key =
-    CoseKey::from_private(priv_der.data(), priv_der.size(), key_err);
   auto payload = make_contents<PayloadSize>();
 
   s.start_timer();
   for (auto _ : s)
   {
     (void)_;
-    CoseBuffer buf;
-    CoseBuffer sign_err;
-    cose_sign_ledger(
-      cose_key,
-      reinterpret_cast<const uint8_t*>(bench_kid.data()),
-      bench_kid.size(),
+    auto buf = ccf::cose::sign_ledger(
+      kp,
+      bench_kid,
       bench_iat,
-      reinterpret_cast<const uint8_t*>(bench_issuer.data()),
-      bench_issuer.size(),
-      reinterpret_cast<const uint8_t*>(bench_subject.data()),
-      bench_subject.size(),
-      reinterpret_cast<const uint8_t*>(bench_txid.data()),
-      bench_txid.size(),
-      payload.data(),
-      payload.size(),
-      buf,
-      sign_err);
+      bench_issuer,
+      bench_subject,
+      bench_txid,
+      payload);
     do_not_optimize(buf);
     clobber_memory();
   }
@@ -134,52 +124,20 @@ template <CurveID Curve, size_t PayloadSize>
 static void benchmark_cose_verify(picobench::state& s)
 {
   ECKeyPair_OpenSSL kp(Curve);
-  auto priv_der = kp.private_key_der();
   auto pub_der = kp.public_key_der();
-  CoseBuffer key_err;
-  auto cose_key =
-    CoseKey::from_private(priv_der.data(), priv_der.size(), key_err);
-  CoseBuffer vkey_err;
-  auto verify_key =
-    CoseKey::from_public(pub_der.data(), pub_der.size(), vkey_err);
+  auto verifier = make_cose_verifier_from_key(pub_der);
   auto payload = make_contents<PayloadSize>();
 
   // Sign once outside the timed section.
-  CoseBuffer buf;
-  CoseBuffer sign_err;
-  cose_sign_ledger(
-    cose_key,
-    reinterpret_cast<const uint8_t*>(bench_kid.data()),
-    bench_kid.size(),
-    bench_iat,
-    reinterpret_cast<const uint8_t*>(bench_issuer.data()),
-    bench_issuer.size(),
-    reinterpret_cast<const uint8_t*>(bench_subject.data()),
-    bench_subject.size(),
-    reinterpret_cast<const uint8_t*>(bench_txid.data()),
-    bench_txid.size(),
-    payload.data(),
-    payload.size(),
-    buf,
-    sign_err);
-  auto envelope = buf.to_vector();
+  auto envelope = ccf::cose::sign_ledger(
+    kp, bench_kid, bench_iat, bench_issuer, bench_subject, bench_txid, payload);
   auto c = decompose(envelope);
 
   s.start_timer();
   for (auto _ : s)
   {
     (void)_;
-    CoseBuffer verify_err;
-    auto rc = cose_verify1(
-      verify_key,
-      c.alg,
-      c.phdr.data(),
-      c.phdr.size(),
-      payload.data(),
-      payload.size(),
-      c.sig.data(),
-      c.sig.size(),
-      verify_err);
+    auto rc = verifier->verify_decomposed(c.phdr, payload, c.sig, c.alg);
     do_not_optimize(rc);
     clobber_memory();
   }
@@ -191,6 +149,7 @@ const std::vector<int> sizes = {10};
 #define PICO_SUFFIX() iterations(sizes)
 
 PICOBENCH_SUITE("cose sign secp256r1");
+
 namespace COSE_SIGN_SECP256R1
 {
   auto sign_256r1_1byte = benchmark_cose_sign<CurveID::SECP256R1, 1>;
@@ -204,6 +163,7 @@ namespace COSE_SIGN_SECP256R1
 }
 
 PICOBENCH_SUITE("cose sign secp384r1");
+
 namespace COSE_SIGN_SECP384R1
 {
   auto sign_384r1_1byte = benchmark_cose_sign<CurveID::SECP384R1, 1>;
@@ -217,6 +177,7 @@ namespace COSE_SIGN_SECP384R1
 }
 
 PICOBENCH_SUITE("cose verify secp256r1");
+
 namespace COSE_VERIFY_SECP256R1
 {
   auto verify_256r1_1byte = benchmark_cose_verify<CurveID::SECP256R1, 1>;
@@ -230,6 +191,7 @@ namespace COSE_VERIFY_SECP256R1
 }
 
 PICOBENCH_SUITE("cose verify secp384r1");
+
 namespace COSE_VERIFY_SECP384R1
 {
   auto verify_384r1_1byte = benchmark_cose_verify<CurveID::SECP384R1, 1>;

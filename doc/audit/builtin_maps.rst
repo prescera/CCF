@@ -229,6 +229,63 @@ The minimum trusted TCB version for new nodes allowed to join the network (:doc:
     :project: CCF
     :members:
 
+``nodes.tdx.measurements``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted launch measurements (MRTD) for new nodes allowed to join the network (Intel TDX only).
+MRTD measures the guest's virtual firmware. A node must also have an entry in ``nodes.tdx.runtime_measurements``.
+
+**Key** Measurement (MRTD), represented as a lowercase hex-encoded string.
+
+**Value** Status represented as JSON.
+
+``nodes.tdx.config_id``
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted configuration identities (MRCONFIGID) for new nodes allowed to join the network (Intel TDX only).
+On Kata Confidential Containers, a node's MRCONFIGID is the SHA-384 digest of the initdata document it was launched with.
+
+**Key** Configuration identity (MRCONFIGID), represented as a lowercase hex-encoded string.
+
+**Value** The initdata document that has this digest, or an empty string if it was not recorded. Nodes do not use this value when they admit a node. The ``add_tdx_config_id`` action of the sample constitution refuses a document that does not match the key.
+
+``nodes.tdx.runtime_measurements``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Trusted (MRTD, RTMR0, RTMR1, RTMR2) tuples for new nodes allowed to join the network (Intel TDX only).
+RTMR0 measures what the host gives the guest before it boots: the memory map, the firmware's variables, and the ACPI and SMBIOS tables. ACPI tables carry code that the guest's kernel runs. RTMR0 differs with the guest's size, so each size is registered.
+RTMR1 measures the guest kernel, and RTMR2 measures the kernel's command line.
+A node whose tuple is not in this map cannot join, even if its MRTD is trusted.
+
+**Key** The tuple, represented as ``<mrtd>:<rtmr0>:<rtmr1>:<rtmr2>`` with each value in lowercase hex.
+
+**Value** Status represented as JSON.
+
+``nodes.tdx.tcb_policies``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The minimum platform state (TCB) for new nodes allowed to join the network (Intel TDX only).
+A node is checked against the entry for its FMSPC, or against the default entry if there is none.
+If neither exists, the node cannot join, so set a default entry before the first node joins.
+
+The minimum TCB evaluation data number is what enforces recent collateral, because Intel signs it.
+The TCB channel is informational: the node declares it, and the signed collateral does not confirm it.
+
+**Key** Intel FMSPC, represented as a lowercase hex string, or the empty string for the default entry.
+
+**Value** Minimum TCB evaluation data number, accepted TCB statuses (only ``UpToDate`` if empty) and TCB channel (``standard`` if not set), represented as JSON.
+
+``nodes.node_join_policy``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Code update policy: JavaScript module, exporting ``apply()``, which evaluates the transparent statements presented by joining nodes whose host data is not explicitly trusted.
+See :ref:`operations/code_upgrade:Code Update Policy` for details.
+It is set with the ``set_node_join_policy`` governance action, and removed with the ``remove_node_join_policy`` governance action.
+
+**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
+
+**Value** JavaScript module, represented as a string.
+
 ``service.info``
 ~~~~~~~~~~~~~~~~
 
@@ -252,6 +309,28 @@ Service identity and status.
         Recovering-- "transition_service_to_open (recovery)"-->WaitingForRecoveryShares;
         WaitingForRecoveryShares -- member shares reassembly--> Open;
         Open-- "start in recovery"-->Recovering;
+
+``service.signing_identities``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Public keys for verifying service COSE signatures, published as ``COSE_KEY`` values in the same transaction as the certificates in ``service.info`` when a service is created or recovered.
+``CLASSICAL`` holds the EC public key of ``service.info.cert``; ``PQ`` holds the ML-DSA public key of ``service.info.pq_cert`` as an RFC 9964 AKP key, and is present exactly when that certificate is.
+A service created before this table existed has no ``CLASSICAL`` entry until its next recovery, so ``CLASSICAL`` falls back to the key of ``service.info.cert``, and older entries may hold DER certificates or public keys.
+``PQ`` never falls back: an incomplete or mismatched pair is rejected, a PQ identity is only introduced by a recovery, and a service holding one only accepts nodes with ML-DSA support.
+
+**Key** Identity type as a little-endian 64-bit unsigned integer.
+
+.. doxygenenum:: ccf::IdentityType
+   :project: CCF
+
+**Value** Represented as JSON.
+
+.. doxygenenum:: ccf::IdentityKind
+   :project: CCF
+
+.. doxygenstruct:: ccf::Identity
+   :project: CCF
+   :members:
 
 ``service.config``
 ~~~~~~~~~~~~~~~~~~
@@ -341,8 +420,7 @@ QuickJS runtime options, used to configure runtimes created by CCF.
 
 ``interpreter.flush``
 ~~~~~~~~~~~~~~~~~~~~~~
-Used by transactions that set the JS application to signal to the interpreter cache system
-that existing instances need to be flushed.
+Used by transactions that set the JS application to signal to the interpreter cache system that existing instances need to be flushed.
 
 **Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
 
@@ -437,168 +515,35 @@ Governance history of the service, captures all COSE Sign 1 governance requests 
 
 **Key** Member ID: SHA-256 fingerprint of the member certificate, represented as a hex-encoded string.
 
-**Value** COSE Sign1
+**Value** COSE Sign1. For proposal creation requests (``ccf.gov.msg.type`` set to ``proposal`` in the protected header), the payload is detached (``nil``) since the signed proposal body is already stored in the ``proposals`` table, written in the same transaction. Ballots and withdrawals embed their payload.
+
+To verify a detached entry, supply the proposal body from the ``proposals`` table as the detached payload when verifying the COSE Sign1 signature. Entries written by older versions of CCF embed the proposal payload as well, so auditors reading historical ledgers should accept both forms.
 
 ``cose_recent_proposals``
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Window of recent COSE signed proposals, kept for the purpose of avoiding potential replay. Submitted proposals must be newer than the timestamp of the median, and not collide with any entry.
+Legacy replay window for COSE signed proposals.
+While both windows are in use, an upgraded primary checks for duplicates in both and uses this window to determine the median timestamp and which proposals to evict.
+Older primaries read and write only the legacy window, even when a matching v2 entry exists.
 
-The window size is set to 100 by default, but can be overriden by setting `recent_cose_proposals_window_size` in ``public:ccf.gov.service.config``.
-
-**Key** ccf.gov.msg.created_at field from COSE protect header, as a string zero-padded to 10 characters, followed by SHA-256 digest of the COSE Sign1, represented as a hex-encoded string and separated by a ':'.
+**Key** The ``ccf.gov.msg.created_at`` protected header as a zero-padded 10-digit decimal string, a colon, and the hex-encoded SHA-256 digest of the COSE Sign1 signature bytes.
 
 **Value** Proposal ID as a string.
 
-``public:ccf.internal.``
-------------------------
-
-``historical_encrypted_ledger_secret``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-On each rekey, the old ledger secret is stored in this table , encrypted with the new secret.
-
-While the contents themselves are encrypted, the table is public so as to be accessible by a node bootstrapping a recovery service.
-
-``encrypted_ledger_secrets``
+``cose_recent_proposals_v2``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Used to broadcast ledger secrets between nodes during a recovery and ledger rekey.
+Replay window for COSE signed proposals, containing up to ``recent_cose_proposals_window_size`` entries (default 100).
+Only a primary that checks this window can detect a re-signed proposal, and only if the proposal has a v2 entry.
+Proposals recorded solely by older primaries have no such entry.
+When maintaining both windows, CCF removes entries whose proposal IDs are no longer in the legacy window on each successful submission.
+If only the v2 window contains entries, CCF uses it alone for replay checks and eviction.
 
-While the contents themselves are encrypted, the table is public so as to be accessible by a node bootstrapping a recovery service.
+**Key** Same format as ``cose_recent_proposals``, but the digest is SHA-256 of the verified COSE Sign1 ``Sig_structure`` (the bytes to be signed).
+This includes the original protected header bytes, empty external AAD and proposal payload, not the signature or unprotected headers.
 
-``tree``
-~~~~~~~~
-
-On every signature transaction, this contains the serialised Merkle Tree for the ledger, between the previous signature and this one.
-
-This is used to generate receipts for historical transactions without having the recompute hashes.
-
-``signatures``
-~~~~~~~~~~~~~~
-
-Signatures emitted by the primary node at regular interval, over the root of the Merkle Tree at that sequence number.
-
-**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-**Value**
-
-.. doxygenstruct:: ccf::PrimarySignature
-   :project: CCF
-   :members:
-
-.. doxygenstruct:: ccf::NodeSignature
-   :project: CCF
-   :members:
-
-``cose_signatures``
-~~~~~~~~~~~~~~~~~~~
-
-COSE signatures emitted by the primary node over the root of the Merkle Tree at that sequence number.
-
-**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-**Value** Raw COSE Sign1 message as byte string (DER-encoded). Implements the following :ccf_repo:`CDDL schema </cddl/ccf-merkle-tree-cose-signature.cddl>`.
-
-``recovery_shares``
-~~~~~~~~~~~~~~~~~~~
-
-Members' recovery_shares, encrypted by the keys recorded in ``members.encryption_public_keys``.
-
-While the contents themselves are encrypted, the table is public so as to be accessible by nodes bootstrapping a recovery service.
-
-``snapshot_evidence``
-~~~~~~~~~~~~~~~~~~~~~
-
-Evidence inserted in the ledger by a primary producing a snapshot to establish provenance.
-
-**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-**Value**
-
-.. doxygenstruct:: ccf::SnapshotHash
-   :project: CCF
-   :members:
-
-``snapshot_status``
-~~~~~~~~~~~~~~~~~~~
-
-Status information recorded when a primary produces a snapshot.
-
-**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-**Value**
-
-.. doxygenstruct:: ccf::SnapshotStatus
-   :project: CCF
-   :members:
-
-``snapshot_create``
-~~~~~~~~~~~~~~~~~~~
-
-Durability marker written when a snapshot is explicitly requested via the operator endpoint.
-This ensures the request is recorded as a real transaction even when it would otherwise
-carry only a transaction flag.
-
-**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-**Value** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-``encrypted_submitted_shares``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Used to persist submitted shares during a recovery.
-
-While the contents themselves are encrypted, the table is public so as to be accessible by nodes bootstrapping a recovery service.
-
-
-``previous_service_identity_endorsement``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-**Value**
-
-.. doxygenstruct:: ccf::CoseEndorsement
-    :project: CCF
-    :members:
-
-The ``endorsement`` field contains the raw COSE Sign1 message implementing the following :ccf_repo:`CDDL schema </cddl/ccf-cose-endorsement-service-identity.cddl>`.
-
-
-``previous_service_last_signed_root``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
-
-**Value** Last signed Merkle root of previous service instance, represented as a hex-encoded string.
-
-``sealed_shares``
-~~~~~~~~~~~~~~~~~
-
-**Value** Per-node encrypted ledger secret wrapping keys, encrypted by the public keys recorded in ``nodes.sealed_recovery_keys``.
-
-While the contents themselves are encrypted, the table is public so as to be accessible by a node starting a recovery service.
-
-.. doxygenstruct:: ccf::SealedSharesInfo
-    :project: CCF
-    :members:
-
-``sealing_recovery_names``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Mapping from sealing recovery names to node IDs for nodes that support local sealing. This table is used alongside ``nodes.sealed_recovery_keys`` to fetch the sealed recovery key when a node is recovering.
-
-**Key** Sealing recovery name of the node, represented as a string.
-
-**Value** Node ID: SHA-256 digest of the node public key, represented as a hex-encoded string.
-
-``last_recovery_type``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-**Value** The mechanism by which the ledger secret was recovered.
-
-.. doxygenenum:: ccf::RecoveryType
-   :project: CCF
+**Value** Proposal ID as a string.
+For these entries the ID is the hex-encoded SHA-256 digest of the ledger root at the transaction's read version followed by the request digest, both in raw bytes.
 
 ``recovery_decision_protocol.nodes``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -649,4 +594,159 @@ See :cpp:enum:`ccf::recovery_decision_protocol::StateMachine` above.
 **Value** The kind of recovery that was performed, either `Quorum`-based which guarantees that there is at most one recovered service using this path, or `Failover`-based which could allow multiple services to recover.
 
 .. doxygenenum:: ccf::recovery_decision_protocol::OpenKinds
+   :project: CCF
+
+``public:ccf.internal.``
+------------------------
+
+``historical_encrypted_ledger_secret``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On each rekey, the old ledger secret is stored in this table , encrypted with the new secret.
+
+While the contents themselves are encrypted, the table is public so as to be accessible by a node bootstrapping a recovery service.
+
+``encrypted_ledger_secrets``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Used to broadcast ledger secrets between nodes during a recovery and ledger rekey.
+
+While the contents themselves are encrypted, the table is public so as to be accessible by a node bootstrapping a recovery service.
+
+``tree``
+~~~~~~~~
+
+On every signature transaction, this contains the serialised Merkle Tree for the ledger, between the previous signature and this one.
+
+This is used to generate receipts for historical transactions without having the recompute hashes.
+
+``signatures``
+~~~~~~~~~~~~~~
+
+Signatures emitted by the primary node at regular interval, over the root of the Merkle Tree at that sequence number.
+
+**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
+
+**Value**
+
+.. doxygenstruct:: ccf::PrimarySignature
+   :project: CCF
+   :members:
+
+.. doxygenstruct:: ccf::NodeSignature
+   :project: CCF
+   :members:
+
+``cose_signatures``
+~~~~~~~~~~~~~~~~~~~
+
+COSE signatures over the Merkle root, keyed by service signing identity type.
+
+**Key** Identity type as a little-endian 64-bit unsigned integer. Only ``CLASSICAL`` (0) is currently populated; ``PQ`` (1) is reserved for future support.
+
+**Value** A CBOR-encoded COSE Sign1 message, stored as a base64-encoded JSON string. Implements the following :ccf_repo:`CDDL schema </cddl/ccf-merkle-tree-cose-signature.cddl>`.
+
+``recovery_shares``
+~~~~~~~~~~~~~~~~~~~
+
+Members' recovery_shares, encrypted by the keys recorded in ``members.encryption_public_keys``.
+
+While the contents themselves are encrypted, the table is public so as to be accessible by nodes bootstrapping a recovery service.
+
+``snapshot_evidence``
+~~~~~~~~~~~~~~~~~~~~~
+
+Evidence inserted in the ledger by a primary producing a snapshot to establish provenance.
+
+**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
+
+**Value**
+
+.. doxygenstruct:: ccf::SnapshotHash
+   :project: CCF
+   :members:
+
+``snapshot_status``
+~~~~~~~~~~~~~~~~~~~
+
+Status information recorded when a primary produces a snapshot.
+
+**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
+
+**Value**
+
+.. doxygenstruct:: ccf::SnapshotStatus
+   :project: CCF
+   :members:
+
+``snapshot_create``
+~~~~~~~~~~~~~~~~~~~
+
+Durability marker written when a snapshot is explicitly requested via the operator endpoint.
+This ensures the request is recorded as a real transaction even when it would otherwise carry only a transaction flag.
+
+**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
+
+**Value** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
+
+``encrypted_submitted_shares``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Used to persist submitted shares during a recovery.
+
+While the contents themselves are encrypted, the table is public so as to be accessible by nodes bootstrapping a recovery service.
+
+
+``previous_service_identity_endorsement``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Endorsements of service identities by the identities that succeed them, keyed by service signing identity type.
+When a service opens, it signs with the key of each identity type an endorsement of the key that signed the previous endorsement of that type, or of its own key if there is none, so that each type chains service identities across disaster recoveries.
+
+**Key** Identity type as a little-endian 64-bit unsigned integer.
+``CLASSICAL`` (0) is written by every service.
+``PQ`` (1) is written by a service with an ML-DSA identity, in the same transaction.
+It endorses the previous ``PQ`` endorsing key over the same epochs, and with the same previous Merkle root, as ``CLASSICAL``, or its own key if the previous service had no ML-DSA identity.
+
+**Value**
+
+.. doxygenstruct:: ccf::CoseEndorsement
+    :project: CCF
+    :members:
+
+The ``endorsement`` field contains the raw COSE Sign1 message implementing the following :ccf_repo:`CDDL schema </cddl/ccf-cose-endorsement-service-identity.cddl>`.
+
+
+``previous_service_last_signed_root``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Key** Sentinel value 0, represented as a little-endian 64-bit unsigned integer.
+
+**Value** Last signed Merkle root of previous service instance, represented as a hex-encoded string.
+
+``sealed_shares``
+~~~~~~~~~~~~~~~~~
+
+**Value** Per-node encrypted ledger secret wrapping keys, encrypted by the public keys recorded in ``nodes.sealed_recovery_keys``.
+
+While the contents themselves are encrypted, the table is public so as to be accessible by a node starting a recovery service.
+
+.. doxygenstruct:: ccf::SealedSharesInfo
+    :project: CCF
+    :members:
+
+``sealing_recovery_names``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Mapping from sealing recovery names to node IDs for nodes that support local sealing. This table is used alongside ``nodes.sealed_recovery_keys`` to fetch the sealed recovery key when a node is recovering.
+
+**Key** Sealing recovery name of the node, represented as a string.
+
+**Value** Node ID: SHA-256 digest of the node public key, represented as a hex-encoded string.
+
+``last_recovery_type``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+**Value** The mechanism by which the ledger secret was recovered.
+
+.. doxygenenum:: ccf::RecoveryType
    :project: CCF

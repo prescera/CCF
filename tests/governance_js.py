@@ -6,7 +6,10 @@ import os
 import tempfile
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 
+import cbor2
+import ccf.cose
 import ccf.ledger
 import infra.clients
 import infra.e2e_args
@@ -17,6 +20,8 @@ import infra.path
 import infra.proc
 import infra.proposal
 import suite.test_requirements as reqs
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec
 from loguru import logger as LOG
 
 
@@ -330,7 +335,7 @@ def test_proposal_withdrawal(network, args):
     return network
 
 
-@reqs.description("Test ballot storage and validation")
+@reqs.description("Test governance resource validation and ballot storage")
 def test_ballot_storage(network, args):
     node = choose_node(network)
 
@@ -343,6 +348,56 @@ def test_ballot_storage(network, args):
         r = c.post("/gov/members/proposals:create", valid_set_recovery_threshold)
         assert r.status_code == 200, r.body.text()
         proposal_id = r.body.json()["proposalId"]
+
+        proposal_path = f"/gov/members/proposals/{proposal_id}"
+        r = c.get(proposal_path)
+        assert r.status_code == 200, r.body.text()
+        unchanged_proposal = r.body.json()
+        other_member_id = network.consortium.get_member_by_local_id(
+            "member1"
+        ).service_id
+
+        for resource_id in ("0" * 63, "0" * 65, "g" * 64, other_member_id):
+            if resource_id != other_member_id:
+                for path in (
+                    f"/gov/service/members/{resource_id}",
+                    f"/gov/service/users/{resource_id}",
+                    f"/gov/service/nodes/{resource_id}",
+                    f"/gov/recovery/encrypted-shares/{resource_id}",
+                    f"/gov/members/proposals/{resource_id}",
+                    f"/gov/members/proposals/{resource_id}/actions",
+                    f"/gov/members/proposals/{resource_id}/ballots/{member_id}",
+                    f"{proposal_path}/ballots/{resource_id}",
+                ):
+                    r = c.get(path)
+                    assert r.status_code == 400, (path, r.body.text())
+                    error = r.body.json()["error"]
+                    assert error["code"] == "InvalidResourceName", error
+
+            for path, message_type in (
+                (f"/gov/members/proposals/{resource_id}:withdraw", "withdrawal"),
+                (
+                    f"/gov/members/proposals/{resource_id}/ballots/{member_id}:submit",
+                    "ballot",
+                ),
+                (f"{proposal_path}/ballots/{resource_id}:submit", "ballot"),
+            ):
+                # Non-hex URLs bypass the client's COSE header inference.
+                r = c.post(
+                    path,
+                    ballot_yes,
+                    cose_header_parameters_override={
+                        "ccf.gov.msg.type": message_type,
+                        "ccf.gov.msg.proposal_id": proposal_id,
+                    },
+                )
+                assert r.status_code == 400, (path, r.body.text())
+                error = r.body.json()["error"]
+                assert error["code"] == "InvalidResourceName", error
+
+        r = c.get(proposal_path)
+        assert r.status_code == 200, r.body.text()
+        assert r.body.json() == unchanged_proposal, r.body.json()
 
         r = c.post(
             f"/gov/members/proposals/{proposal_id}/ballots/{member_id}:submit", {}
@@ -445,21 +500,54 @@ def test_proposal_replay_protection(network, args):
         # Fill window size with proposals
         window_size = 100
         now = infra.clients.get_clock()
-        submitted = []
-        for i in range(window_size):
+        for i in range(window_size - 1):
             c.set_created_at_override((now + i).moment())
             proposal = unique_always_accept_noop()
             r = c.post("/gov/members/proposals:create", proposal)
             assert r.status_code == 200, r.body.text()
-            submitted.append(proposal)
 
-        # Re-submitting the last proposal is detected as a replay
-        last_index = window_size - 1
-        c.set_created_at_override((now + last_index).moment())
-        r = c.repeat_last_request()
-        assert (
-            r.status_code == 400 and r.body.json()["error"]["code"] == "ProposalReplay"
-        ), r.body.text()
+        # Fill the last slot with two valid signatures over identical COSE bytes.
+        path = "/gov/members/proposals:create"
+        member = node.identity("member0")
+        cert = Path(member.cert).read_text()
+        key = Path(member.key).read_text()
+        payload = json.dumps(always_accept_noop).encode()
+        phdr = infra.clients.cose_protected_headers_api_v1(
+            path, int((now + (window_size - 1)).moment().timestamp())
+        )
+        original = ccf.cose.create_cose_sign1(payload, key, cert, phdr)
+        tag = cbor2.loads(original)
+        protected, unprotected, body, signature = tag.value
+        public_key = x509.load_pem_x509_certificate(cert.encode()).public_key()
+        if isinstance(public_key, ec.EllipticCurvePublicKey):
+            # Use the other valid ECDSA signature even with deterministic signers.
+            width = len(signature) // 2
+            s = int.from_bytes(signature[width:], "big")
+            other = signature[:width] + (public_key.curve.group_order - s).to_bytes(
+                width, "big"
+            )
+            resigned = cbor2.dumps(
+                cbor2.CBORTag(tag.tag, [protected, unprotected, body, other])
+            )
+        else:
+            resigned = ccf.cose.create_cose_sign1(payload, key, cert, phdr)
+
+        for envelope in (original, resigned):
+            ccf.cose.verify_cose_sign1_with_cert(cert.encode(), envelope, use_key=False)
+        protected2, _, body2, signature2 = cbor2.loads(resigned).value
+        assert protected2 == protected and body2 == body
+        assert signature2 != signature
+
+        headers = {"content-type": infra.clients.CONTENT_TYPE_COSE}
+        with node.api_versioned_client(api_version=args.gov_api_version) as raw:
+            r = raw.post(path, original, headers=headers)
+            assert r.status_code == 200, r.body.text()
+            last_id = r.body.json()["proposalId"]
+            for envelope in (original, resigned):
+                r = raw.post(path, envelope, headers=headers)
+                assert r.status_code == 400, r.body.text()
+                assert r.body.json()["error"]["code"] == "ProposalReplay", r.body.text()
+                assert last_id in r.body.json()["error"]["message"], r.body.text()
 
         # Submitting proposals earlier than, or in the first half of the window is rejected
         c.set_created_at_override((now - 1).moment())
@@ -1149,8 +1237,44 @@ def test_set_constitution_validation(network, args):
                 False
             ), f"Expected error from validateConstitution for: '{constitution}'"
 
-    # Minimal valid constitutions
+    # Ballots must not have access to constitution validation.
+    with node.api_versioned_client(
+        None, None, "member0", api_version=args.gov_api_version
+    ) as c:
+        r = c.post("/gov/members/proposals:create", always_accept_with_one_vote)
+        assert r.status_code == 200, r.body.text()
+        assert r.body.json()["proposalState"] == "Open", r.body.json()
+        proposal_id = r.body.json()["proposalId"]
+        member_id = network.consortium.get_member_by_local_id("member0").service_id
+        r = c.post(
+            f"/gov/members/proposals/{proposal_id}/ballots/{member_id}:submit",
+            vote("""
+                if (typeof ccf.gov !== "undefined") {
+                    throw new Error("ccf.gov is available in a ballot");
+                }
+                return true;
+                """),
+        )
+        assert r.status_code == 200, r.body.text()
+        assert r.body.json()["proposalState"] == "Accepted", r.body.json()
+
+    # Minimal valid constitutions, checking API access in each execution phase.
+    validate_body = """
+        if (moduleGovType !== "object" || typeof ccf.gov.validateConstitution !== "function") {
+            throw new Error("validateConstitution is not available in validate");
+        }
+        return {valid: true};
+        """
+    resolve_body = """
+        if (moduleGovType !== "undefined" || typeof ccf.gov !== "undefined") {
+            throw new Error("ccf.gov is available in resolve");
+        }
+        return "Accepted";
+        """
     apply_body = """
+        if (moduleGovType !== "undefined" || typeof ccf.gov !== "undefined") {
+            throw new Error("ccf.gov is available in apply");
+        }
         const proposed_actions = JSON.parse(proposal)["actions"];
         if (proposed_actions.length !== 1 || proposed_actions[0].name !== "set_constitution")
         {
@@ -1160,19 +1284,120 @@ def test_set_constitution_validation(network, args):
             new ArrayBuffer(8),
             ccf.jsonCompatibleToBuf(proposed_actions[0].args.constitution));
         """
-    for constitution in (
-        """
-        export function validate(input) { return {valid: true} }
-        export function resolve(proposal, proposerId, votes) { return "Accepted" }
-        export function apply(proposal, proposerId) { """ + apply_body + "}",
-        """
-        export function validate(input) { return {valid: true} }
-        export function resolve(proposal, proposerId, votes, proposalId) { return "Accepted" }
-        export function apply(proposal, proposerId) { """ + apply_body + "}",
+    for resolve_args in (
+        "proposal, proposerId, votes",
+        "proposal, proposerId, votes, proposalId",
     ):
+        constitution = f"""
+        const moduleGovType = typeof ccf === "undefined" ? "undefined" : typeof ccf.gov;
+        export function validate(input) {{ {validate_body} }}
+        export function resolve({resolve_args}) {{ {resolve_body} }}
+        export function apply(proposal, proposerId) {{ {apply_body} }}
+        """
         network.consortium.set_constitution_raw(node, constitution)
 
     # Reset original constitution
+    network.consortium.set_constitution(node, args.constitution)
+
+    return network
+
+
+@reqs.description("Test execution time limit on evaluation of proposed constitution")
+def test_set_constitution_evaluation_timeout(network, args):
+    # NB: Governance JS is bounded by no less than the default execution time
+    # limit, so this stalls the node for at least that long. That exceeds the
+    # election timeout used in tests, so this must only run on a single node
+    # network, where there is no backup to trigger an election.
+    assert (
+        len(network.get_joined_nodes()) == 1
+    ), "This test stalls the primary beyond the election timeout"
+    node = choose_node(network)
+
+    # Evaluating the proposed constitution is bounded by the same execution time
+    # limit as the calling validate step, so a constitution which never finishes
+    # evaluating fails the proposal rather than stalling the node indefinitely.
+    try:
+        network.consortium.set_constitution_raw(
+            node,
+            """
+            export function validate(input) {}
+            export function resolve(proposal, proposerId, votes) {}
+            export function apply(proposal, proposerId) {}
+            for (;;) {}
+            """,
+        )
+    except infra.proposal.ProposalNotCreated as e:
+        r = e.response
+        assert r.status_code == 500, r
+        message = r.body.json()["error"]["message"]
+        assert "Operation took too long to complete." in message, r.body.text()
+    else:
+        assert False, "Expected timeout from validateConstitution"
+
+    # The node is still responsive, and accepts a valid constitution
+    network.consortium.set_constitution(node, args.constitution)
+
+    return network
+
+
+@reqs.description("Test governance module-scope runtime limits on ballots")
+def test_ballot_module_scope_restrictions(network, args):
+    # NB: An infinite loop at module scope stalls the primary for at least the
+    # default execution time limit, which exceeds the election timeout used in
+    # tests. This must run on a single-node network.
+    assert (
+        len(network.get_joined_nodes()) == 1
+    ), "This test stalls the primary beyond the election timeout"
+    node = choose_node(network)
+
+    member0_id = network.consortium.get_member_by_local_id("member0").service_id
+    member1_id = network.consortium.get_member_by_local_id("member1").service_id
+
+    def submit_bad_then_good(bad_ballot, expected_reason_substring):
+        # Follows the pattern of test_vote_failure_reporting: member0 submits
+        # the misbehaving ballot (proposal stays Open, voteFailures not yet
+        # surfaced), then member1 submits a passing ballot pushing the proposal
+        # to Accepted and revealing member0's voteFailure.
+        with node.api_versioned_client(
+            None, None, "member0", api_version=args.gov_api_version
+        ) as c:
+            r = c.post("/gov/members/proposals:create", always_accept_with_one_vote)
+            assert r.status_code == 200, r.body.text()
+            assert r.body.json()["proposalState"] == "Open", r.body.json()
+            proposal_id = r.body.json()["proposalId"]
+
+            r = c.post(
+                f"/gov/members/proposals/{proposal_id}/ballots/{member0_id}:submit",
+                bad_ballot,
+            )
+            assert r.status_code == 200, r.body.text()
+            assert r.body.json()["proposalState"] == "Open", r.body.json()
+
+        with node.api_versioned_client(
+            None, None, "member1", api_version=args.gov_api_version
+        ) as c:
+            r = c.post(
+                f"/gov/members/proposals/{proposal_id}/ballots/{member1_id}:submit",
+                ballot_yes,
+            )
+            assert r.status_code == 200, r.body.text()
+            rj = r.body.json()
+            assert rj["proposalState"] == "Accepted", rj
+            vf = rj.get("voteFailures", {})
+            assert member0_id in vf, rj
+            assert expected_reason_substring in vf[member0_id]["reason"], vf[member0_id]
+
+    # Ballot 1: infinite loop at module scope must time out, not stall the
+    # node indefinitely.
+    looping_ballot = {
+        "ballot": (
+            "for (;;) {}\n"
+            "export function vote (proposal, proposer_id) { return true; }"
+        )
+    }
+    submit_bad_then_good(looping_ballot, "Operation took too long to complete.")
+
+    # The node is still responsive.
     network.consortium.set_constitution(node, args.constitution)
 
     return network

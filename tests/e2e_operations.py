@@ -14,12 +14,14 @@ import random
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
 import time
 import urllib.parse
 from contextlib import contextmanager, redirect_stdout
+from datetime import UTC, datetime
 
 import cbor2
 import ccf.ledger
@@ -38,6 +40,7 @@ import infra.network
 import infra.path
 import infra.platform_detection
 import infra.proc
+import infra.recovery_trace
 import infra.utils
 import suite.test_requirements as reqs
 from ccf.tx_id import TxID
@@ -45,6 +48,11 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from infra import snp
 from loguru import logger as LOG
+
+# Snapshots written by releases before 7.0 carry JSON receipts, which
+# ccf.ledger.Snapshot rejects. These remain in testdata for the recovery and
+# LTS compatibility tests, which replay the ledger of those services.
+LEGACY_RECEIPT_SNAPSHOT_SERVICES = {"eol_service", "expired_service", "sgx_service"}
 
 
 @reqs.description("Move committed ledger files to read-only directory")
@@ -79,7 +87,7 @@ def test_parse_snapshot_file(network, args):
                 primary.remote.snapshots_dir_name,
             )
 
-        def run(self):
+        def _run(self):
             seen = set()
             while not self.is_stopped():
                 for snapshot in os.listdir(self.snapshots_dir):
@@ -105,7 +113,7 @@ def test_parse_snapshot_file(network, args):
             self.member = network.consortium.get_any_active_member()
             self.reader = reader
 
-        def run(self):
+        def _run(self):
             while not self.is_stopped() and self.reader.is_alive():
                 self.member.update_ack_state_digest(self.primary)
 
@@ -176,21 +184,6 @@ def test_forced_ledger_chunk(network, args):
     return network
 
 
-def find_snapshot_after_seqno(snapshots_dir, seqno):
-    for snapshot_name in os.listdir(snapshots_dir):
-        with ccf.ledger.Snapshot(
-            os.path.join(snapshots_dir, snapshot_name)
-        ) as snapshot:
-            snapshot_seqno = snapshot.get_public_domain().get_seqno()
-            if snapshot_seqno > seqno:
-                LOG.info(f"Found a snapshot at {snapshot_seqno} which is after {seqno}")
-                return snapshot_seqno
-
-    raise RuntimeError(
-        f"Could not find a snapshot after seqno {seqno} in {snapshots_dir}"
-    )
-
-
 def find_latest_committed_snapshot_name(network, count=1):
     assert count > 0, f"Expected positive snapshot count, got {count}"
     primary, _ = network.find_primary()
@@ -231,10 +224,9 @@ def test_forced_snapshot(network, args):
     # Issue some more transactions
     network.txs.issue(network, number_txs=5)
 
-    snapshots_dir = network.get_committed_snapshots(
-        primary, target_seqno=hwm_pre_proposal + 1, wait_for_target_seqno=True
-    )
-    find_snapshot_after_seqno(snapshots_dir, hwm_pre_proposal)
+    snapshot_path = primary.wait_for_snapshot(hwm_pre_proposal + 1)
+    with ccf.ledger.Snapshot(snapshot_path) as snapshot:
+        assert snapshot.get_public_domain().get_seqno() > hwm_pre_proposal
 
     # Do not issue another transaction after this call. The snapshot request
     # must make all preceding transactions available in a committed chunk even
@@ -283,13 +275,10 @@ def test_forced_snapshot_while_opening(network, args):
 
     issue_governance_txs(5)
 
-    snapshots_dir = network.get_committed_snapshots(
-        primary,
-        target_seqno=hwm_pre_proposal + 1,
-        force_txs=False,
-        wait_for_target_seqno=True,
-    )
-    snapshot_seqno = find_snapshot_after_seqno(snapshots_dir, hwm_pre_proposal)
+    snapshot_path = primary.wait_for_snapshot(hwm_pre_proposal + 1)
+    with ccf.ledger.Snapshot(snapshot_path) as snapshot:
+        snapshot_seqno = snapshot.get_public_domain().get_seqno()
+        assert snapshot_seqno > hwm_pre_proposal
 
     _, committed_ledger_dirs = primary.get_ledger()
     ledger = ccf.ledger.Ledger(
@@ -327,6 +316,7 @@ def test_snapshot_create_endpoint(network, args):
     with primary.client(interface_name=infra.interfaces.PRIMARY_RPC_INTERFACE) as c:
         r = c.post("/node/snapshot:create")
         assert r.status_code == http.HTTPStatus.NOT_FOUND, r
+        assert r.body.json()["error"]["code"] == "ResourceNotFound", r
 
     with primary.client(
         interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
@@ -334,64 +324,23 @@ def test_snapshot_create_endpoint(network, args):
         r = c.post("/node/snapshot:create")
         assert r.status_code == http.HTTPStatus.NO_CONTENT, r
 
-    snapshots_dir = network.get_committed_snapshots(
-        primary,
-        target_seqno=hwm_pre_request + 1,
-        force_txs=False,
-        wait_for_target_seqno=True,
-    )
-    find_snapshot_after_seqno(snapshots_dir, hwm_pre_request)
+    snapshot_path = primary.wait_for_snapshot(hwm_pre_request + 1)
+    with ccf.ledger.Snapshot(snapshot_path) as snapshot:
+        assert snapshot.get_public_domain().get_seqno() > hwm_pre_request
 
     return network
-
-
-# https://github.com/microsoft/CCF/issues/1858
-@reqs.description("Generate snapshot larger than ring buffer max message size")
-def test_large_snapshot(network, args):
-    primary, _ = network.find_primary()
-
-    # Submit some dummy transactions
-    entry_size = 10000  # Lower bound on serialised write set size
-    iterations = int(args.max_msg_size_bytes) // entry_size
-    LOG.debug(f"Recording {iterations} large entries")
-    with primary.client(identity="user0") as c:
-        for idx in range(iterations):
-            c.post(
-                "/app/log/public?scope=test_large_snapshot",
-                body={"id": idx, "msg": "X" * entry_size},
-                log_capture=[],
-            )
-
-    # Force a snapshot at the following signature
-    primary.trigger_snapshot()
-
-    # Check that there is at least a snapshot larger than args.max_msg_size_bytes
-    snapshots_dir = network.get_committed_snapshots(primary)
-    extra_data_size_bytes = 10000  # Upper bound on additional snapshot data (e.g. receipt) that is passed separately from the snapshot
-    for s in os.listdir(snapshots_dir):
-        snapshot_size = os.stat(os.path.join(snapshots_dir, s)).st_size
-        if snapshot_size > int(args.max_msg_size_bytes) + extra_data_size_bytes:
-            # Make sure that large snapshot can be parsed
-            snapshot = ccf.ledger.Snapshot(os.path.join(snapshots_dir, s))
-            assert snapshot.get_len() == snapshot_size
-            LOG.info(
-                f"Found snapshot [{snapshot_size}] larger than ring buffer max msg size {args.max_msg_size_bytes}"
-            )
-            return network
-
-    raise RuntimeError(
-        f"Could not find any snapshot file larger than {args.max_msg_size_bytes}"
-    )
 
 
 def test_snapshot_access(network, args):
     primary, backups = network.find_nodes()
 
-    snapshots_dir = network.get_committed_snapshots(primary)
-    snapshot_name = ccf.ledger.latest_snapshot(snapshots_dir)
+    network.txs.issue(network, number_txs=1)
+    trigger_txid = primary.trigger_snapshot()
+    snapshot_path = primary.wait_for_snapshot(trigger_txid.seqno)
+    snapshot_name = os.path.basename(snapshot_path)
     snapshot_index, _ = ccf.ledger.snapshot_index_from_filename(snapshot_name)
 
-    with open(os.path.join(snapshots_dir, snapshot_name), "rb") as f:
+    with open(snapshot_path, "rb") as f:
         snapshot_data = f.read()
 
     for node in (primary, *backups):
@@ -404,11 +353,14 @@ def test_snapshot_access(network, args):
     interface = primary.host.rpc_interfaces[infra.interfaces.FILE_SERVING_RPC_INTERFACE]
     loc = f"https://{infra.interfaces.make_address(interface.public_host, interface.public_port)}"
 
-    with primary.client(
-        interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
-    ) as file_client, primary.client(
-        interface_name=infra.interfaces.PRIMARY_RPC_INTERFACE
-    ) as disabled_client:
+    with (
+        primary.client(
+            interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
+        ) as file_client,
+        primary.client(
+            interface_name=infra.interfaces.PRIMARY_RPC_INTERFACE
+        ) as disabled_client,
+    ):
 
         def do_request(http_verb, *args, **kwargs):
             r = disabled_client.call(*args, http_verb=http_verb, **kwargs)
@@ -450,6 +402,21 @@ def test_snapshot_access(network, args):
                     assert "location" in r.headers, r.headers
                     actual = r.headers["location"]
                     assert actual == expected
+
+        for since in ("", "foo", "1x", "-1", str(2**64)):
+            for method in ("GET", "HEAD"):
+                r = do_request(
+                    method, f"/node/snapshot?since={since}", allow_redirects=False
+                )
+                assert r.status_code == http.HTTPStatus.BAD_REQUEST, r
+                if method == "GET":
+                    error = r.body.json()["error"]
+                    assert error["code"] == "InvalidQueryParameterValue", r
+                    assert "Unable to parse value" in error["message"], r
+
+        for method in ("GET", "HEAD"):
+            r = do_request(method, f"{path}.missing", allow_redirects=False)
+            assert r.status_code == http.HTTPStatus.NOT_FOUND, r
 
         r = do_request("HEAD", path)
         assert r.status_code == http.HTTPStatus.OK.value, r
@@ -509,6 +476,27 @@ def test_snapshot_access(network, args):
                 expected == actual
             ), f"Binary mismatch, {len(expected)} vs {len(actual)}:\n{expected}\nvs\n{actual}"
 
+        # Ranges which reach beyond the end of the file are clamped to the
+        # whole file, rather than underflowing or overflowing
+        for oversized_range in [
+            f"-{total_size + 1}",
+            f"-{2**64 - 1}",
+            f"0-{2**64 - 1}",
+        ]:
+            for want_digest in [None, "sha-256=1"]:
+                headers = {"range": f"bytes={oversized_range}"}
+                if want_digest is not None:
+                    headers["want-repr-digest"] = want_digest
+                r = do_request("GET", path, headers=headers)
+                assert r.status_code == http.HTTPStatus.PARTIAL_CONTENT.value, r
+                assert (
+                    r.headers["content-range"] == f"bytes 0-{range_max}/{total_size}"
+                ), r.headers
+                actual = r.body.data()
+                assert (
+                    snapshot_data == actual
+                ), f"Binary mismatch for range {oversized_range}, {total_size} vs {len(actual)}"
+
         # Check error handling for invalid ranges
         for invalid_range, err_msg in [
             (f"{a}-foo", "Unable to parse end of range value foo"),
@@ -517,12 +505,30 @@ def test_snapshot_access(network, args):
             (f"{b}-{a}", "out of order"),
             ("-1-5", "Invalid format"),
             ("-", "Invalid range"),
+            ("-0", "out of order"),
+            (f"{total_size}-", "out of order"),
+            (f"{total_size}-{total_size}", "out of order"),
+            (f"{a}-{a - 1}", "out of order"),
             ("-foo", "Unable to parse end of range offset value foo"),
             ("", "Invalid format"),
         ]:
             r = do_request("GET", path, headers={"range": f"bytes={invalid_range}"})
             assert r.status_code == http.HTTPStatus.BAD_REQUEST.value, r
             assert err_msg in r.body.json()["error"]["message"], r
+
+        for invalid_header, err_msg in [
+            ("items=0-1", "Only 'bytes' is supported"),
+            ("bytes=0-1,2-3", "Multiple ranges are not supported"),
+            (f"bytes={total_size + 1}-", "larger than total file size"),
+            (f"bytes={2**64}-", "Unable to parse start of range"),
+            (f"bytes=0-{2**64}", "Unable to parse end of range"),
+            (f"bytes=-{2**64}", "Unable to parse end of range offset"),
+        ]:
+            r = do_request("GET", path, headers={"range": invalid_header})
+            assert r.status_code == http.HTTPStatus.BAD_REQUEST, r
+            error = r.body.json()["error"]
+            assert error["code"] == "InvalidHeaderValue", r
+            assert err_msg in error["message"], r
 
 
 def test_snapshot_repr_digest(network, args):
@@ -533,9 +539,10 @@ def test_snapshot_repr_digest(network, args):
     """
     primary, _ = network.find_nodes()
 
-    snapshots_dir = network.get_committed_snapshots(primary)
-    snapshot_name = ccf.ledger.latest_snapshot(snapshots_dir)
-    snapshot_path = os.path.join(snapshots_dir, snapshot_name)
+    network.txs.issue(network, number_txs=1)
+    trigger_txid = primary.trigger_snapshot()
+    snapshot_path = primary.wait_for_snapshot(trigger_txid.seqno)
+    snapshot_name = os.path.basename(snapshot_path)
     with open(snapshot_path, "rb") as f:
         snapshot_data = f.read()
 
@@ -625,6 +632,7 @@ def run_manual_snapshot_tests(const_args):
     args.snapshot_tx_interval = (
         10000  # Large interval to avoid interference from regular snapshots
     )
+    args.snapshot_time_interval = "0s"
 
     with infra.network.network(
         args.nodes,
@@ -635,6 +643,10 @@ def run_manual_snapshot_tests(const_args):
     ) as network:
         network.start_and_open(args)
 
+        # These bounded, read-only checks must keep the explicitly requested
+        # snapshot latest. Run before tests which issue further snapshot requests.
+        test_snapshot_access(network, args)
+        test_snapshot_repr_digest(network, args)
         test_snapshot_selection(network, args)
         test_forced_snapshot(network, args)
         test_snapshot_create_endpoint(network, args)
@@ -672,24 +684,15 @@ def test_snapshot_selection(network, args):
 
     LOG.info("Creating snapshots")
     primary, backups = network.find_nodes()
-    for i in range(3):
+    for _ in range(max(3, len(backups))):
+        target = network.txs.issue(network, number_txs=1)
         primary.trigger_snapshot()
-        # Snapshot creation and commit takes time. All of the helpers we have to track/poll this
-        # are expensive, so try a short sleep
-        time.sleep(1)
-
-    snapshots_dir = network.get_committed_snapshots(
-        primary,
-        force_txs=False,
-    )
+        primary.wait_for_snapshot(target.seqno)
 
     src_snapshots = []
-    for snapshot_name in os.listdir(snapshots_dir):
-        if ccf.ledger.is_snapshot_file_committed(snapshot_name):
-            seqno, _ = ccf.ledger.snapshot_index_from_filename(snapshot_name)
-            src_snapshots.append(
-                (seqno, snapshot_name, os.path.join(snapshots_dir, snapshot_name))
-            )
+    for snapshot_path in primary.get_snapshots():
+        index = ccf.ledger.snapshot_index_from_filename(snapshot_path)
+        src_snapshots.append((index, os.path.basename(snapshot_path), snapshot_path))
 
     src_snapshots.sort()
     best_snapshot = src_snapshots[-1][1]
@@ -865,13 +868,13 @@ def test_corrupt_snapshot_handling(network, args):
 
     # Craft corrupt snapshot data that passes separate_segments() (valid header
     # with non-zero body size and non-empty receipt area) but fails
-    # verify_snapshot() because the receipt is not valid JSON.
+    # verify_snapshot() because the receipt is not a COSE_Sign1 message.
     # SerialisedEntryHeader is 8 bytes: version(1) + flags(1) + size(48-bit LE)
     body_size = 16
     header = bytes([1, 0]) + body_size.to_bytes(6, "little")
     assert len(header) == 8
     body = b"\x00" * body_size
-    receipt = b"this is not valid json!!"
+    receipt = b"this is not a valid receipt!!"
     corrupt_data = header + body + receipt
 
     # Use the newest snapshot for the writable dir so it is tried first
@@ -884,7 +887,10 @@ def test_corrupt_snapshot_handling(network, args):
     # ---- Part 1: writable dir (rename succeeds) + read-only config dir ----
     LOG.info("Part 1: corrupt snapshots in both writable and read-only directories")
 
-    with tempfile.TemporaryDirectory() as writable_dir, tempfile.TemporaryDirectory() as read_only_dir:
+    with (
+        tempfile.TemporaryDirectory() as writable_dir,
+        tempfile.TemporaryDirectory() as read_only_dir,
+    ):
         # Place corrupt snapshots
         with open(os.path.join(writable_dir, writable_snapshot_name), "wb") as f:
             f.write(corrupt_data)
@@ -1107,6 +1113,39 @@ def test_ledger_chunk_access(network, args):
         with node.client(
             interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
         ) as c:
+            for since in (None, "", "foo", "1x", "-1", str(2**64)):
+                query = "" if since is None else f"?since={since}"
+                for method in ("GET", "HEAD"):
+                    r = c.call(
+                        f"/node/ledger_chunk{query}",
+                        http_verb=method,
+                        allow_redirects=False,
+                    )
+                    assert r.status_code == http.HTTPStatus.BAD_REQUEST, r
+                    if method == "GET":
+                        error = r.body.json()["error"]
+                        assert error["code"] == "InvalidQueryParameterValue", r
+                        expected_message = (
+                            "Missing required query parameter"
+                            if since is None
+                            else "Unable to parse value"
+                        )
+                        assert expected_message in error["message"], r
+
+            for method in ("GET", "HEAD"):
+                r = c.call(
+                    f"/node/ledger_chunk?since={2**64 - 1}",
+                    http_verb=method,
+                    allow_redirects=True,
+                )
+                assert r.status_code == http.HTTPStatus.NOT_FOUND, r
+                if method == "GET":
+                    assert r.body.json()["error"]["code"] == "ResourceNotFound", r
+
+            r = c.get("/node/ledger_chunk/does-not-exist", allow_redirects=False)
+            assert r.status_code == http.HTTPStatus.NOT_FOUND, r
+            assert r.body.json()["error"]["code"] == "ResourceNotFound", r
+
             main_ledger_dir = node.get_main_ledger_dir()
             chunks = [
                 f for f in os.listdir(main_ledger_dir) if f.endswith(".committed")
@@ -1206,6 +1245,27 @@ def test_ledger_chunk_access(network, args):
             etag == f'"sha-256=:{expected_b64}:"'
         ), f"ETag digest mismatch: expected sha-256=:{expected_b64}:, got {etag}"
 
+        for match in ("*", f'"not-this-chunk", {etag}'):
+            for method in ("GET", "HEAD"):
+                r = c.call(
+                    chunk_url,
+                    http_verb=method,
+                    headers={"if-none-match": match},
+                    allow_redirects=False,
+                )
+                assert r.status_code == http.HTTPStatus.NOT_MODIFIED, r
+                assert r.body.data() == b"", r
+                assert r.headers["etag"] == etag, r.headers
+
+        for match in ("not-quoted", '"unterminated', f"W/{etag}"):
+            r = c.get(
+                chunk_url,
+                headers={"if-none-match": match},
+                allow_redirects=False,
+            )
+            assert r.status_code == http.HTTPStatus.BAD_REQUEST, r
+            assert r.body.json()["error"]["code"] == "InvalidHeaderValue", r
+
         # 2. GET with If-None-Match that does NOT match returns a fresh download
         r = c.get(
             chunk_url,
@@ -1295,6 +1355,22 @@ def test_ledger_chunk_access(network, args):
         assert (
             range_etag == f'"sha-256=:{range_expected_b64}:"'
         ), f"Range ETag mismatch: expected sha-256=:{range_expected_b64}:, got {range_etag}"
+
+        # A suffix longer than the representation selects the full content.
+        r = c.get(
+            chunk_url,
+            headers={"range": f"bytes=-{total_size + 1}"},
+            allow_redirects=False,
+        )
+        assert r.status_code == http.HTTPStatus.PARTIAL_CONTENT.value, r
+        assert r.body.data() == chunk_data
+
+        r = c.get(
+            chunk_url,
+            headers={"range": "bytes=-0"},
+            allow_redirects=False,
+        )
+        assert r.status_code == http.HTTPStatus.BAD_REQUEST.value, r
 
         # Non-matching If-None-Match on range -> fresh partial download
         r = c.call(
@@ -1484,6 +1560,217 @@ def test_ledger_chunk_repr_digest(network, args):
         ), f"Expected partial body of {range_end + 1} bytes, got {len(r.body.data())}"
 
 
+def test_committed_ledger_prefix_access(network, args):
+    primary, _ = network.find_primary()
+    prefix_suffix = infra.node.COMMITTED_PREFIX_FILE_SUFFIX
+    first_txid = network.txs.issue(
+        network, number_txs=1, send_private=False, send_public=True
+    )
+
+    with primary.client(
+        interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
+    ) as c:
+        locator = f"/node/ledger_chunk?since={first_txid.seqno}"
+
+        r = c.get(locator, allow_redirects=False)
+        assert r.status_code == http.HTTPStatus.NOT_FOUND, r
+
+        r = c.get(f"{locator}&include_committed_prefix=false", allow_redirects=False)
+        assert r.status_code == http.HTTPStatus.NOT_FOUND, r
+
+        r = c.get(f"{locator}&include_committed_prefix=invalid", allow_redirects=False)
+        assert r.status_code == http.HTTPStatus.BAD_REQUEST, r
+
+        r = c.head(f"{locator}&include_committed_prefix=true", allow_redirects=False)
+        assert r.status_code == http.HTTPStatus.TEMPORARY_REDIRECT, r
+
+        r = c.get(f"{locator}&include_committed_prefix=true", allow_redirects=False)
+        assert r.status_code == http.HTTPStatus.TEMPORARY_REDIRECT, r
+        prefix_url = urllib.parse.urlparse(r.headers["Location"]).path
+        first_prefix_name = os.path.basename(prefix_url)
+        assert first_prefix_name.endswith(prefix_suffix), first_prefix_name
+        first_start, first_end = ccf.ledger.range_from_filename(
+            first_prefix_name
+            # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+            .removesuffix(prefix_suffix)
+            # END SDK 7.0.18 compatibility.
+        )
+        assert first_start == first_txid.seqno
+        assert first_end is not None and first_end >= first_start
+
+        r = c.head(prefix_url, allow_redirects=False)
+        assert r.status_code == http.HTTPStatus.OK, r
+        assert r.headers["x-ms-ccf-ledger-chunk-kind"] == "committed-prefix", r
+        assert r.headers["x-ms-ccf-ledger-chunk-name"] == first_prefix_name, r
+        prefix_size = int(r.headers["content-length"])
+        first_etag = r.headers["etag"]
+
+        r = c.get(
+            prefix_url,
+            allow_redirects=False,
+            headers={"want-repr-digest": "sha-256=1"},
+        )
+        assert r.status_code == http.HTTPStatus.OK, r
+        first_prefix = r.body.data()
+        assert len(first_prefix) == prefix_size
+        expected_digest = base64.b64encode(
+            hashlib.sha256(first_prefix).digest()
+        ).decode()
+        assert r.headers["repr-digest"] == f"sha-256=:{expected_digest}:"
+
+        for local_only in (False, True):
+            with primary.download_ledger(
+                first_end,
+                start_seqno=first_start,
+                local_only=local_only,
+                include_committed_prefix=True,
+            ) as ledger_paths:
+                assert len(ledger_paths) == 1, ledger_paths
+                assert ledger_paths[0].endswith(prefix_suffix), ledger_paths
+                chunk_path = ledger_paths[0]
+                # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+                # Older SDKs can read the bytes but not the prefix filename.
+                chunk_path = chunk_path.removesuffix(prefix_suffix)
+                os.rename(ledger_paths[0], chunk_path)
+                # END SDK 7.0.18 compatibility.
+                downloaded_chunk = ccf.ledger.LedgerChunk(chunk_path)
+                downloaded_start, downloaded_end = downloaded_chunk.get_seqnos()
+                assert downloaded_start == first_start
+                assert downloaded_end >= first_end
+                assert any(
+                    tx.get_txid() == first_txid for tx in downloaded_chunk
+                ), first_txid
+
+        range_end = min(31, prefix_size - 1)
+        r = c.get(
+            prefix_url,
+            allow_redirects=False,
+            headers={"range": f"bytes=0-{range_end}"},
+        )
+        assert r.status_code == http.HTTPStatus.PARTIAL_CONTENT, r
+        assert r.body.data() == first_prefix[: range_end + 1]
+
+        # Ranges spanning the header, the entries, and the positions table
+        positions_start = int.from_bytes(
+            first_prefix[: ccf.ledger.LEDGER_HEADER_SIZE], byteorder="little"
+        )
+        for range_value, expected in (
+            (f"bytes=4-{positions_start}", first_prefix[4 : positions_start + 1]),
+            (f"bytes={positions_start - 2}-", first_prefix[positions_start - 2 :]),
+            ("bytes=-6", first_prefix[-6:]),
+        ):
+            r = c.get(prefix_url, allow_redirects=False, headers={"range": range_value})
+            assert r.status_code == http.HTTPStatus.PARTIAL_CONTENT, r
+            assert r.body.data() == expected, range_value
+
+        r = c.get(
+            prefix_url,
+            allow_redirects=False,
+            headers={"range": "bytes=4-11", "want-repr-digest": "sha-256=1"},
+        )
+        assert r.status_code == http.HTTPStatus.PARTIAL_CONTENT, r
+        assert r.body.data() == first_prefix[4:12]
+        assert r.headers["repr-digest"] == f"sha-256=:{expected_digest}:"
+
+        for invalid_range in (f"bytes={prefix_size}-", "bytes=10-5"):
+            r = c.get(
+                prefix_url, allow_redirects=False, headers={"range": invalid_range}
+            )
+            assert r.status_code == http.HTTPStatus.BAD_REQUEST, r
+
+        with tempfile.TemporaryDirectory() as ledger_dir:
+            first_path = os.path.join(
+                ledger_dir,
+                first_prefix_name
+                # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+                .removesuffix(prefix_suffix),
+                # END SDK 7.0.18 compatibility.
+            )
+            with open(first_path, "wb") as prefix_file:
+                prefix_file.write(first_prefix)
+
+            chunk = ccf.ledger.LedgerChunk(first_path)
+            assert chunk.get_seqnos() == (first_start, first_end)
+            assert len(chunk) == first_end - first_start + 1
+            assert not chunk.is_committed()
+
+            second_txid = network.txs.issue(
+                network, number_txs=1, send_private=False, send_public=True
+            )
+            assert second_txid.seqno > first_end
+
+            r = c.get(prefix_url, allow_redirects=False)
+            assert r.status_code == http.HTTPStatus.OK, r
+            assert r.body.data() == first_prefix
+            assert r.headers["etag"] == first_etag
+
+            next_seqno = first_end + 1
+            r = c.get(
+                "/node/ledger_chunk"
+                f"?since={next_seqno}&include_committed_prefix=true",
+                allow_redirects=False,
+            )
+            assert r.status_code == http.HTTPStatus.TEMPORARY_REDIRECT, r
+            second_url = urllib.parse.urlparse(r.headers["Location"]).path
+            second_prefix_name = os.path.basename(second_url)
+            second_start, second_end = ccf.ledger.range_from_filename(
+                second_prefix_name
+                # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+                .removesuffix(prefix_suffix)
+                # END SDK 7.0.18 compatibility.
+            )
+            assert second_start == next_seqno
+            assert second_end is not None and second_end >= second_txid.seqno
+
+            r = c.get(second_url, allow_redirects=False)
+            assert r.status_code == http.HTTPStatus.OK, r
+            second_path = os.path.join(
+                ledger_dir,
+                second_prefix_name
+                # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+                .removesuffix(prefix_suffix),
+                # END SDK 7.0.18 compatibility.
+            )
+            with open(second_path, "wb") as prefix_file:
+                prefix_file.write(r.body.data())
+
+            # Each prefix is a self-contained chunk, and consecutive prefixes
+            # are contiguous.
+            second_chunk = ccf.ledger.LedgerChunk(second_path)
+            assert second_chunk.get_seqnos() == (second_start, second_end)
+            assert len(second_chunk) == second_end - second_start + 1
+            assert second_start == first_end + 1
+
+        r = c.get(
+            "/node/ledger_chunk"
+            f"?since={second_end + 1_000_000}&include_committed_prefix=true",
+            allow_redirects=False,
+        )
+        assert r.status_code == http.HTTPStatus.NOT_FOUND, r
+
+        r = c.get(
+            "/node/ledger_chunk/committed_prefix/not-a-prefix",
+            allow_redirects=False,
+        )
+        assert r.status_code == http.HTTPStatus.BAD_REQUEST, r
+
+        network.create_and_wait_for_ledger_chunk(primary)
+        canonical_response = c.get(locator, allow_redirects=True)
+        assert canonical_response.status_code == http.HTTPStatus.OK, canonical_response
+        canonical_name = canonical_response.headers["x-ms-ccf-ledger-chunk-name"]
+        assert canonical_name.endswith(ccf.ledger.COMMITTED_FILE_SUFFIX), canonical_name
+
+        with primary.download_ledger(
+            second_txid.seqno,
+            start_seqno=first_start,
+            include_committed_prefix=True,
+        ) as ledger_paths:
+            assert [os.path.basename(p) for p in ledger_paths] == [canonical_name]
+            txids = [tx.get_txid() for tx in ccf.ledger.LedgerChunk(ledger_paths[0])]
+            assert txids.count(first_txid) == 1, txids
+            assert txids.count(second_txid) == 1, txids
+
+
 def test_ledger_chunk_redirect_recent(network, args):
     """
     Access ledger chunk that is missing locally on a backup, after the initial index,
@@ -1506,10 +1793,6 @@ def test_ledger_chunk_redirect_recent(network, args):
     with late_backup.client(
         interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
     ) as c:
-        r = c.head(
-            f"/node/ledger_chunk?since={start_of_last_chunk}", allow_redirects=False
-        )
-        assert r.status_code == http.HTTPStatus.PERMANENT_REDIRECT.value, r
         expected_host = primary.get_public_rpc_host(
             interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
         )
@@ -1517,6 +1800,22 @@ def test_ledger_chunk_redirect_recent(network, args):
             interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
         )
         expected_location = f"https://{infra.interfaces.make_address(expected_host, expected_port)}/node/ledger_chunk?since={start_of_last_chunk}"
+
+        r = c.head(
+            f"/node/ledger_chunk?since={start_of_last_chunk}"
+            "&include_committed_prefix=true",
+            allow_redirects=False,
+        )
+        assert r.status_code == http.HTTPStatus.TEMPORARY_REDIRECT.value, r
+        assert (
+            r.headers["Location"]
+            == f"{expected_location}&include_committed_prefix=true"
+        ), r
+
+        r = c.head(
+            f"/node/ledger_chunk?since={start_of_last_chunk}", allow_redirects=False
+        )
+        assert r.status_code == http.HTTPStatus.PERMANENT_REDIRECT.value, r
         assert r.headers["Location"] == expected_location, r
         r = c.get(
             f"/node/ledger_chunk?since={start_of_last_chunk}", allow_redirects=True
@@ -1544,8 +1843,10 @@ def test_ledger_chunk_redirect_gap(network, args):
         commit_seqno = TxID.from_str(r["transaction_id"]).seqno
 
     new_node = network.create_node()
-    # force primary to generate a new snapshot after commit idx
-    network.get_committed_snapshots()
+    # Commit a transaction beyond the old boundary before requesting a snapshot.
+    target = network.txs.issue(network, number_txs=1)
+    primary.trigger_snapshot()
+    primary.wait_for_snapshot(target.seqno)
     network.join_node(
         new_node,
         args.package,
@@ -1582,6 +1883,20 @@ def test_ledger_chunk_redirect_gap(network, args):
         with new_node.client(
             interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
         ) as c:
+            r = c.head(
+                f"/node/ledger_chunk?since={download_index}"
+                "&include_committed_prefix=true",
+                allow_redirects=False,
+            )
+            assert r.status_code == http.HTTPStatus.TEMPORARY_REDIRECT.value, r
+            redirect_query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(r.headers["Location"]).query
+            )
+            assert redirect_query == {
+                "since": [str(download_index)],
+                "include_committed_prefix": ["true"],
+            }, r
+
             r = c.head(
                 f"/node/ledger_chunk?since={download_index}", allow_redirects=False
             )
@@ -1636,9 +1951,6 @@ def run_file_operations(args):
         json.dump(service_data, ntf)
         ntf.flush()
 
-        args.max_msg_size_bytes = f"{1024 ** 2}"
-        args.ledger_max_transaction_bytes = f"{1024 ** 2 - 2048}"
-
         with tempfile.TemporaryDirectory() as tmp_dir:
             txs = app.LoggingTxs("user0")
             with infra.network.network(
@@ -1660,9 +1972,6 @@ def run_file_operations(args):
                 test_save_committed_ledger_files(network, args)
                 test_parse_snapshot_file(network, args)
                 test_forced_ledger_chunk(network, args)
-                test_large_snapshot(network, args)
-                test_snapshot_access(network, args)
-                test_snapshot_repr_digest(network, args)
                 test_empty_snapshot(network, args)
                 test_nulled_snapshot(network, args)
                 test_corrupt_snapshot_handling(network, args)
@@ -1692,6 +2001,18 @@ def run_ledger_chunk_download(args):
         test_ledger_chunk_repr_digest(network, args)
         test_ledger_chunk_redirect_recent(network, args)
         test_ledger_chunk_redirect_gap(network, args)
+
+
+def run_committed_ledger_prefix_download(args):
+    with infra.network.network(
+        args.nodes,
+        args.binary_dir,
+        args.debug_nodes,
+        pdb=args.pdb,
+        txs=app.LoggingTxs("user0"),
+    ) as network:
+        network.start_and_open(args)
+        test_committed_ledger_prefix_access(network, args)
 
 
 def run_tls_san_checks(const_args):
@@ -1848,9 +2169,10 @@ def run_config_timeout_check(const_args):
     if infra.platform_detection.is_snp():
         env.update(snp.get_aci_env())
 
-    with open(os.path.join(start_node_path, "out"), "wb") as stdout, open(
-        os.path.join(start_node_path, "err"), "wb"
-    ) as stderr:
+    with (
+        open(os.path.join(start_node_path, "out"), "wb") as stdout,
+        open(os.path.join(start_node_path, "err"), "wb") as stderr,
+    ):
         proc = subprocess.Popen(
             [
                 os.path.join(".", os.path.basename(node.remote.BIN)),
@@ -1904,6 +2226,166 @@ def run_sighup_check(const_args):
         assert any("SIGHUP: " in line for line in lines), "Hangup should be logged"
 
 
+def run_runtime_lifecycle_checks(args):
+    def assert_log_order(output, *messages):
+        offset = 0
+        for message in messages:
+            index = output.find(message, offset)
+            assert (
+                index >= 0
+            ), f"Expected {message!r} after offset {offset} in:\n{output}"
+            offset = index + len(message)
+
+    shutdown_sequence = (
+        "Created new node",
+        "Output self-signed node certificate",
+        "Entering event loop",
+        "SIGTERM: Shutting down enclave gracefully...",
+        "Stopping RPC transports",
+        "Enclave stopped successfully. Stopping host...",
+        "Exited event loop",
+        "Shutting down enclave",
+        "cleanup iteration(s)",
+    )
+
+    with infra.network.network(
+        args.nodes, args.binary_dir, args.debug_nodes, pdb=args.pdb
+    ) as network:
+        network.start_and_open(args)
+        node = network.nodes[0]
+        node.stop()
+        out, _ = node.remote.get_logs()
+        with open(out, encoding="utf-8") as f:
+            output = f.read()
+        assert_log_order(output, *shutdown_sequence)
+        assert "Failed to close uv loop" not in output, output
+
+        root = pathlib.Path(node.remote.remote.root).resolve()
+        with open(root / "0.config.json", encoding="utf-8") as f:
+            original_config = json.load(f)
+        env = os.environ.copy()
+        if infra.platform_detection.is_snp():
+            env.update(snp.get_aci_env())
+
+        for failure in ("bind", "output", "pending_join", "startup_signal"):
+            with tempfile.TemporaryDirectory(dir=root) as temp:
+                temp = pathlib.Path(temp).resolve()
+                config = copy.deepcopy(original_config)
+                # These nodes are not part of the network, or its trace capture.
+                config.pop("observability", None)
+                config["ledger"]["directory"] = str(temp / "ledger")
+                config["snapshots"]["directory"] = str(temp / "snapshots")
+                config["output_files"]["pid_file"] = str(temp / "node.pid")
+                with socket.socket() as blocker:
+                    if failure == "bind":
+                        blocker.bind(("127.0.0.1", 0))
+                        blocker.listen()
+                        interface = next(
+                            iter(config["network"]["rpc_interfaces"].values())
+                        )
+                        interface["bind_address"] = (
+                            f"127.0.0.1:{blocker.getsockname()[1]}"
+                        )
+                    elif failure == "output":
+                        config["output_files"]["node_certificate_file"] = str(temp)
+                    elif failure == "startup_signal":
+                        os.mkfifo(temp / "certificate")
+                        config["output_files"]["node_certificate_file"] = str(
+                            temp / "certificate"
+                        )
+                    else:
+                        blocker.bind(("127.0.0.1", 0))
+                        blocker.listen()
+                        blocker.settimeout(10)
+                        config["command"]["type"] = "Join"
+                        config["command"]["join"][
+                            "target_rpc_address"
+                        ] = f"127.0.0.1:{blocker.getsockname()[1]}"
+                        config["command"]["join"]["fetch_recent_snapshot"] = False
+                    config_path = temp / "config.json"
+                    config_path.write_text(json.dumps(config), encoding="utf-8")
+                    command = [
+                        str(root / os.path.basename(node.remote.BIN)),
+                        "--config",
+                        str(config_path),
+                        "--log-level",
+                        "Trace",
+                    ]
+                    if failure in ("pending_join", "startup_signal"):
+                        with (
+                            open(temp / "out", "w+", encoding="utf-8") as out,
+                            subprocess.Popen(
+                                command,
+                                cwd=root,
+                                env=env,
+                                stdout=out,
+                                stderr=subprocess.STDOUT,
+                            ) as proc,
+                        ):
+                            try:
+                                if failure == "pending_join":
+                                    # Leave TLS incomplete to exercise curl
+                                    # cancellation while NodeState is alive.
+                                    connection, _ = blocker.accept()
+                                    with connection:
+                                        proc.send_signal(signal.SIGTERM)
+                                        assert proc.wait(timeout=30) == 0
+                                else:
+                                    # FIFO output holds startup before uv_run.
+                                    # Release it only after sending the signal.
+                                    deadline = time.monotonic() + 30
+                                    while "Created new node" not in (
+                                        temp / "out"
+                                    ).read_text(encoding="utf-8"):
+                                        assert proc.poll() is None
+                                        assert time.monotonic() < deadline
+                                        time.sleep(0.01)
+                                    proc.send_signal(signal.SIGTERM)
+                                    with os.fdopen(
+                                        os.open(
+                                            temp / "certificate",
+                                            os.O_RDONLY | os.O_NONBLOCK,
+                                        ),
+                                        "rb",
+                                    ):
+                                        assert proc.wait(timeout=30) == 0
+                            finally:
+                                if proc.poll() is None:
+                                    proc.kill()
+                                    proc.wait()
+                            out.seek(0)
+                            output = out.read()
+                        assert_log_order(output, *shutdown_sequence)
+                        assert "Failed to close uv loop" not in output, output
+                        continue
+                    result = subprocess.run(
+                        command,
+                        cwd=root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                assert result.returncode == 1, result
+                if failure == "output":
+                    startup_sequence = (
+                        "Created new node",
+                        "Error starting node: Failed to open file",
+                    )
+                else:
+                    startup_sequence = ("Error starting node:",)
+                    assert "Created new node" not in result.stdout, result
+                assert_log_order(
+                    result.stdout,
+                    *startup_sequence,
+                    "Shutting down enclave",
+                    "cleanup iteration(s)",
+                )
+                assert "Entering event loop" not in result.stdout, result
+                assert "Failed to close uv loop" not in result.stdout, result
+
+
 def run_configuration_file_checks(args):
     LOG.info(
         f"Verifying JSON configuration samples in {args.config_samples_dir} directory"
@@ -1922,6 +2404,222 @@ def run_configuration_file_checks(args):
         ).returncode
         assert rc == 0, f"Failed to check configuration: {rc}"
         LOG.success(f"Successfully check sample configuration file {config}")
+
+        with open(config, encoding="utf-8") as config_file:
+            config_json = json.load(config_file)
+
+        for worker_threads, valid in (
+            (0, True),
+            (1, True),
+            (65533, True),
+            (0.0, True),
+            (1.0, True),
+            (65533.0, True),
+            (-1, False),
+            (-1.0, False),
+            (1.5, False),
+            (65534, False),
+            (65534.0, False),
+            (1e20, False),
+            ("1", False),
+            (True, False),
+            (None, False),
+        ):
+            worker_config = copy.deepcopy(config_json)
+            worker_config["worker_threads"] = worker_threads
+            with tempfile.NamedTemporaryFile(mode="w+") as temp_config:
+                json.dump(worker_config, temp_config)
+                temp_config.flush()
+                for flags in (["--check"],) if valid else (["--check"], []):
+                    result = infra.proc.ccall(
+                        bin_path, f"--config={temp_config.name}", *flags
+                    )
+                    if valid:
+                        assert result.returncode == 0, result
+                    else:
+                        assert result.returncode != 0, result
+                        output = result.stdout + result.stderr
+                        assert (
+                            b"Error validating JSON schema for configuration file"
+                            in output
+                        ), result
+                        assert b'context: <root>["worker_threads"]' in output, result
+
+        interface_name = next(iter(config_json["network"]["rpc_interfaces"]))
+        for accepted_endpoints, valid in (
+            (["/node/.*"], True),
+            (["/node/.*", "("], False),
+        ):
+            endpoints_config = copy.deepcopy(config_json)
+            endpoints_config["network"]["rpc_interfaces"][interface_name][
+                "accepted_endpoints"
+            ] = accepted_endpoints
+            with tempfile.NamedTemporaryFile(mode="w+") as temp_config:
+                json.dump(endpoints_config, temp_config)
+                temp_config.flush()
+                for flags in (["--check"],) if valid else (["--check"], []):
+                    result = infra.proc.ccall(
+                        bin_path, f"--config={temp_config.name}", *flags
+                    )
+                    if valid:
+                        assert result.returncode == 0, result
+                    else:
+                        # CLI::ExitCodes::ValidationError
+                        assert result.returncode == 105, result
+                        assert (
+                            "Invalid accepted_endpoints pattern '(' for RPC "
+                            f"interface '{interface_name}'"
+                        ).encode() in result.stdout + result.stderr, result
+
+        for timeout in ("0s", "0us", "1us", "500us", "999us", "1000us", "1ms"):
+            valid = timeout in ("0s", "0us", "1000us", "1ms")
+            config_json["pending_node_timeout"] = timeout
+            with tempfile.NamedTemporaryFile(mode="w+") as temp_config:
+                json.dump(config_json, temp_config)
+                temp_config.flush()
+                for flags in (["--check"],) if valid else (["--check"], []):
+                    result = infra.proc.ccall(
+                        bin_path, f"--config={temp_config.name}", *flags
+                    )
+                    if valid:
+                        assert result.returncode == 0, result
+                    else:
+                        assert result.returncode != 0, result
+                        assert (
+                            b"pending_node_timeout must be 0s or at least 1ms"
+                            in result.stdout + result.stderr
+                        ), result
+
+
+def run_limit_config_checks(args):
+    with open(
+        os.path.join(args.config_samples_dir, "minimal_config.json"), encoding="utf-8"
+    ) as config_file:
+        base = json.load(config_file)
+
+    legacy = {
+        "memory": {
+            "circuit_size": "3MB",
+            "max_msg_size": "64MB",
+            "max_fragment_size": "256KB",
+        }
+    }
+    cases = [
+        ({}, True),
+        ({**legacy, "ledger": {"max_transaction_size": "64MB"}}, True),
+        ({"ledger": {"max_read_size": "64MB", "max_transaction_size": "64MB"}}, True),
+        (
+            {"ledger": {"max_read_size": "64MB", "max_transaction_size": "67108865B"}},
+            False,
+        ),
+        (
+            {
+                **legacy,
+                "ledger": {
+                    "max_read_size": "32MB",
+                    "max_transaction_size": "32MB",
+                    "max_pending_append_bytes": "0",
+                },
+                "node_to_node": {"max_message_size": "16MB"},
+            },
+            True,
+        ),
+    ]
+    for settings, valid in cases:
+        config = copy.deepcopy(base)
+        config.update(settings)
+        with tempfile.NamedTemporaryFile(mode="w+") as temp_config:
+            json.dump(config, temp_config)
+            temp_config.flush()
+            for flags in (["--check"],) if valid else (["--check"], []):
+                result = infra.proc.ccall(
+                    args.package, f"--config={temp_config.name}", *flags
+                )
+                output = result.stdout + result.stderr
+                if not valid:
+                    assert result.returncode != 0, result
+                    assert b"ledger.max_read_size" in output, result
+                    continue
+                assert result.returncode == 0, result
+                memory = settings.get("memory", {})
+                for field in ("circuit_size", "max_msg_size", "max_fragment_size"):
+                    notice = f"memory.{field} is deprecated".encode()
+                    assert (notice in output) == (field in memory), result
+                if "max_msg_size" in memory:
+                    read_state = (
+                        "ignored"
+                        if "max_read_size" in settings.get("ledger", {})
+                        else "used"
+                    )
+                    frame_state = (
+                        "ignored"
+                        if "max_message_size" in settings.get("node_to_node", {})
+                        else "used"
+                    )
+                    assert f"{read_state} for ledger.max_read_size".encode() in output
+                    assert (
+                        f"{frame_state} for node_to_node.max_message_size".encode()
+                        in output
+                    )
+
+    for tls_enabled in (False, True):
+        for limit in (None, 0, 1, 2, 23726566, 23726567):
+            config = copy.deepcopy(base)
+            if tls_enabled:
+                config["network"]["node_to_node_tls_interface"] = {
+                    "bind_address": "127.0.0.1:0"
+                }
+            if limit is not None:
+                config["node_to_node_message_limit"] = limit
+            valid = not tls_enabled or limit in (None, 2, 23726566)
+            with tempfile.NamedTemporaryFile(mode="w+") as temp_config:
+                json.dump(config, temp_config)
+                temp_config.flush()
+                for flags in (["--check"],) if valid else (["--check"], []):
+                    result = infra.proc.ccall(
+                        args.package, f"--config={temp_config.name}", *flags
+                    )
+                    if valid:
+                        assert result.returncode == 0, result
+                    else:
+                        assert result.returncode != 0, result
+                        assert (
+                            b"TLS sending-key record budget must be between 2 and 23726566"
+                            in result.stdout + result.stderr
+                        ), result
+
+        for timeout, valid in (
+            (None, True),
+            ("0ms", False),
+            ("999us", False),
+            ("1ms", True),
+            ("4294967295ms", True),
+            ("4294967296ms", not tls_enabled),
+        ):
+            config = copy.deepcopy(base)
+            if tls_enabled:
+                config["network"]["node_to_node_tls_interface"] = {
+                    "bind_address": "127.0.0.1:0"
+                }
+            if timeout is not None:
+                config["client_connection_timeout"] = timeout
+            with tempfile.NamedTemporaryFile(mode="w+") as temp_config:
+                json.dump(config, temp_config)
+                temp_config.flush()
+                for flags in (["--check"],) if valid else (["--check"], []):
+                    result = infra.proc.ccall(
+                        args.package, f"--config={temp_config.name}", *flags
+                    )
+                    if valid:
+                        assert result.returncode == 0, result
+                    else:
+                        assert result.returncode != 0, result
+                        expected_error = (
+                            b"TCP user timeout must fit a positive uint32"
+                            if timeout == "4294967296ms"
+                            else b"client_connection_timeout must be at least 1ms"
+                        )
+                        assert expected_error in result.stdout + result.stderr, result
 
 
 def run_preopen_readiness_check(args):
@@ -1969,12 +2667,10 @@ def run_pid_file_check(args):
             if node.remote.check_done(timeout=0):
                 break
             time.sleep(0.1)
-        out, _ = node.remote.get_logs()
-        with open(out, "r") as outf:
-            last_line = outf.readlines()[-1].strip()
-        assert last_line.endswith(
+        # The restart truncated the log, and a trace exporter may log after this.
+        assert node.check_log_for_error_message(
             "PID file node.pid already exists. Exiting."
-        ), last_line
+        )
         LOG.info("Node shut down for the right reason")
         network.ignoring_shutdown_errors = True
 
@@ -2023,25 +2719,56 @@ def run_max_uncommitted_tx_count(const_args):
 
 
 def run_service_subject_name_check(args):
+    expected_subject = x509.Name(
+        [
+            x509.NameAttribute(x509.NameOID.COMMON_NAME, "https://this.test.service"),
+            x509.NameAttribute(x509.NameOID.ORGANIZATION_NAME, "CCF User"),
+        ]
+    )
+
+    def service_subject(network):
+        with open(network.cert_path, "rb") as cert_file:
+            cert = x509.load_pem_x509_certificate(cert_file.read(), default_backend())
+        primary, _ = network.find_primary()
+        with primary.client() as c:
+            r = c.get("/node/network")
+            assert r.status_code == http.HTTPStatus.OK.value, r
+            cert_pem = r.body.json()["service_certificate"]
+            node_cert = x509.load_pem_x509_certificate(
+                cert_pem.encode(), default_backend()
+            )
+        assert node_cert.subject == cert.subject, (node_cert.subject, cert.subject)
+        return cert.subject
+
     with infra.network.network(
         args.nodes,
         args.binary_dir,
         args.debug_nodes,
         pdb=args.pdb,
     ) as network:
-        network.start_and_open(args, service_subject_name="CN=This test service")
-        # Check service_cert.pem
-        with open(network.cert_path, "rb") as cert_file:
-            cert = x509.load_pem_x509_certificate(cert_file.read(), default_backend())
-            assert cert.subject.rfc4514_string() == "CN=This test service", cert
-        # Check /node/service endpoint
+        network.start_and_open(
+            args,
+            service_subject_name="CN=https://this.test.service,O=CCF User",
+            pq_service_cert_file="custom_pq_service_cert.pem",
+        )
+        assert os.path.basename(network.pq_cert_path) == "custom_pq_service_cert.pem"
+        assert "pq_service_cert.pem" not in network.nodes[0].remote.remote.list_files()
+        subject = service_subject(network)
+        assert subject == expected_subject, subject
+
+        LOG.info("Renewing service certificate preserves its subject name")
         primary, _ = network.find_primary()
-        with primary.client() as c:
-            r = c.get("/node/network")
-            assert r.status_code == http.HTTPStatus.OK.value, r
-            cert_pem = r.body.json()["service_certificate"]
-            cert = x509.load_pem_x509_certificate(cert_pem.encode(), default_backend())
-            assert cert.subject.rfc4514_string() == "CN=This test service", cert
+        renewed_validity_days = args.maximum_service_certificate_validity_days
+        assert renewed_validity_days != args.initial_service_cert_validity_days
+        network.consortium.set_service_certificate_validity(
+            primary,
+            valid_from=str(datetime.now(UTC)),
+            validity_period_days=renewed_validity_days,
+        )
+        network.verify_service_certificate_validity_period(renewed_validity_days)
+        network.refresh_service_identity_file(args)
+        renewed_subject = service_subject(network)
+        assert renewed_subject.public_bytes() == subject.public_bytes(), renewed_subject
 
 
 def run_cose_only_mode_upgrade(args):
@@ -2499,6 +3226,9 @@ def run_empty_ledger_dir_check(args):
                 network.start(args, ledger_dir=tmp_dir)
             except Exception as start_error:
                 LOG.debug(f"Ignoring expected network start failure: {start_error}")
+                network.ignore_error_pattern_on_shutdown(
+                    "On start, ledger directory should not exist or be empty"
+                )
 
             # Check that the node has failed with the expected error message
             if not primary.check_log_for_error_message(
@@ -2585,7 +3315,7 @@ def run_initial_uvm_descriptor_checks(const_args):
             with recovered_primary.client() as c:
                 r = c.get("/node/network").body.json()
                 recovery_seqno = int(r["current_service_create_txid"].split(".")[1])
-            network.stop_all_nodes()
+            recovered_network.stop_all_nodes()
             ledger = ccf.ledger.Ledger(
                 recovered_primary.remote.ledger_paths(),
                 committed_only=False,
@@ -2594,7 +3324,9 @@ def run_initial_uvm_descriptor_checks(const_args):
             )
             for chunk in ledger:
                 _, chunk_end_seqno = chunk.get_seqnos()
-                if chunk_end_seqno < recovery_seqno:
+                # Open chunks have no end seqno, so they may contain the
+                # recovery transaction. Only skip chunks known to end earlier.
+                if chunk_end_seqno is not None and chunk_end_seqno < recovery_seqno:
                     continue
                 for tx in chunk:
                     tables = tx.get_public_domain().get_tables()
@@ -2628,6 +3360,37 @@ def run_initial_tcb_version_checks(const_args):
         LOG.info("Start a network and stop it")
         network.start_and_open(args)
         primary, _ = network.find_primary()
+
+        def get_min_tcb_versions(node):
+            with node.api_versioned_client(api_version=args.gov_api_version) as uc:
+                r = uc.get("/gov/service/join-policy")
+                assert r.status_code == http.HTTPStatus.OK, r
+                return r.body.json()["snp"]["tcbVersions"]
+
+        LOG.info("Fetch current join policy to get the minimum TCB version")
+        tcb_versions = get_min_tcb_versions(primary)
+        assert len(tcb_versions) == 1, tcb_versions
+        cpuid, node_tcb = next(iter(tcb_versions.items()))
+        LOG.info(f"Current minimum TCB version for {cpuid}: {node_tcb}")
+
+        # Lowering microcode, the first byte of the hex string on every product,
+        # gives a minimum that admits the node's TCB version, so recovery must
+        # keep it as is rather than replace it with the node's TCB version
+        node_tcb_hex = node_tcb["hexstring"]
+        microcode = int(node_tcb_hex[:2], 16)
+        assert microcode > 0, node_tcb
+        tcb_hex_before_recovery = f"{microcode - 1:02x}{node_tcb_hex[2:]}"
+        LOG.info(
+            f"Proposing minimum TCB version for {cpuid}: {tcb_hex_before_recovery}"
+        )
+        network.consortium.set_snp_minimum_tcb_version_hex(
+            primary, cpuid, tcb_hex_before_recovery
+        )
+        tcb_versions_before_recovery = get_min_tcb_versions(primary)
+        assert (
+            tcb_versions_before_recovery[cpuid]["hexstring"] == tcb_hex_before_recovery
+        ), tcb_versions_before_recovery
+
         network_service_identity_file, _ = network.save_service_identity_to_file()
         snapshots_dir = network.get_committed_snapshots(primary)
         network.stop_all_nodes()
@@ -2663,12 +3426,18 @@ def run_initial_tcb_version_checks(const_args):
                 snapshots_dir=snapshots_dir,
             )
             recovered_primary, _ = recovered_network.find_primary()
-            LOG.info("Check that the TCB_version is present in the recovery tx")
+            LOG.info("Check that recovery kept the minimum TCB version")
+            tcb_versions = get_min_tcb_versions(recovered_primary)
+            assert (
+                tcb_versions == tcb_versions_before_recovery
+            ), f"Expected minimum TCB versions {tcb_versions_before_recovery} after recovery, got {tcb_versions}"
+
+            LOG.info("Check that the TCB_version is not written by the recovery tx")
             recovery_seqno = None
             with recovered_primary.client() as c:
                 r = c.get("/node/network").body.json()
                 recovery_seqno = int(r["current_service_create_txid"].split(".")[1])
-            network.stop_all_nodes()
+            recovered_network.stop_all_nodes()
             ledger = ccf.ledger.Ledger(
                 recovered_primary.remote.ledger_paths(),
                 committed_only=False,
@@ -2677,7 +3446,9 @@ def run_initial_tcb_version_checks(const_args):
             )
             for chunk in ledger:
                 _, chunk_end_seqno = chunk.get_seqnos()
-                if chunk_end_seqno < recovery_seqno:
+                # Open chunks have no end seqno, so they may contain the
+                # recovery transaction. Only skip chunks known to end earlier.
+                if chunk_end_seqno is not None and chunk_end_seqno < recovery_seqno:
                     continue
                 for tx in chunk:
                     tables = tx.get_public_domain().get_tables()
@@ -2685,14 +3456,14 @@ def run_initial_tcb_version_checks(const_args):
                     if seqno < recovery_seqno:
                         continue
                     else:
+                        assert seqno == recovery_seqno, (seqno, recovery_seqno)
                         tables = tx.get_public_domain().get_tables()
-                        tcb_versions = tables["public:ccf.gov.nodes.snp.tcb_versions"]
-                        assert len(tcb_versions) == 1, tcb_versions
-                        LOG.info(
-                            f"Recovery TCB_version found in ledger: {tcb_versions}"
-                        )
+                        assert "public:ccf.gov.service.info" in tables, tables.keys()
+                        assert (
+                            "public:ccf.gov.nodes.snp.tcb_versions" not in tables
+                        ), tables["public:ccf.gov.nodes.snp.tcb_versions"]
                         return
-            assert False, "No TCB_version found in recovery ledger"
+            assert False, "No recovery tx found in recovery ledger"
 
 
 def run_recovery_local_unsealing(
@@ -2890,6 +3661,9 @@ def run_recovery_decision_protocol(const_args):
             assert (
                 recovery_type == '"Quorum"'
             ), f"Network self-healing open type was {recovery_type} instead of Quorum"
+            infra.recovery_trace.validate_recovery_trace_if_enabled(
+                recovered_network, args.label
+            )
 
 
 def run_recovery_decision_protocol_timeout_path(const_args):
@@ -2942,6 +3716,9 @@ def run_recovery_decision_protocol_timeout_path(const_args):
             assert (
                 recovery_type == '"Failover"'
             ), f"Network self-healing open type was {recovery_type} instead of Failover"
+            infra.recovery_trace.validate_recovery_trace_if_enabled(
+                recovered_network, args.label
+            )
 
 
 def run_recovery_decision_protocol_multiple_timeout(const_args):
@@ -2994,6 +3771,9 @@ def run_recovery_decision_protocol_multiple_timeout(const_args):
                 node.refresh_network_state(verify_ca=False)
 
             assert len(recovered_network.get_joined_nodes()) == len(args.nodes)
+            infra.recovery_trace.validate_recovery_trace_if_enabled(
+                recovered_network, args.label
+            )
 
 
 def run_read_ledger_on_testdata(args):
@@ -3021,9 +3801,19 @@ def run_read_ledger_on_testdata(args):
         )
         for snapshot_file in os.scandir(snapshot_path):
             if snapshot_file.is_file() and snapshot_file.name.endswith(".committed"):
-                snapshot_path = os.path.join(snapshot_path, snapshot_file.name)
-                LOG.info(f"Reading and validating snapshot {snapshot_path}")
-                with ccf.ledger.Snapshot(snapshot_file.path) as snapshot:
+                LOG.info(f"Reading and validating snapshot {snapshot_file.path}")
+                # Release tests use the published SDK, which may accept JSON
+                # receipts. Local SDK tests enforce COSE-only snapshot receipts.
+                try:
+                    snapshot = ccf.ledger.Snapshot(snapshot_file.path)
+                except ccf.ledger.InvalidSnapshotException as e:
+                    if testdata_dir.name not in LEGACY_RECEIPT_SNAPSHOT_SERVICES:
+                        raise
+                    assert "Snapshot receipt is not a COSE_Sign1 receipt" in str(e), e
+                    LOG.info(f"Legacy snapshot rejected: {e}")
+                    continue
+
+                with snapshot:
                     tables = snapshot.get_public_domain().get_tables()
                     LOG.info(
                         f"Valid snapshot at {snapshot_file.path} with {len(tables)} tables"
@@ -3256,7 +4046,7 @@ def run_merkle_verification_level(args):
             good_data[: source_size // 2]
             + b"\00" * null_block_size
             + good_data[source_size // 2 + null_block_size :],
-            "index out of range",
+            "is smaller than the minimum entry size",
         ),
         (
             "header_offset_too_large",
@@ -3308,14 +4098,24 @@ def run_merkle_verification_level(args):
             for tx in chunk:
                 tx.get_public_domain()
 
-            assert (
-                False
-            ), f"Expected to raise exception while parsing corrupted ledger chunk {name}"
-
-        except Exception as e:
+        except (
+            AssertionError,
+            # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+            IndexError,
+            # END SDK 7.0.18 compatibility.
+            ValueError,
+        ) as e:
+            # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+            if name == "nulled_block" and isinstance(e, IndexError):
+                expected_parse_error = "index out of range"
+            # END SDK 7.0.18 compatibility.
             assert expected_parse_error in str(
                 e
             ), f"Unexpected error message for corruption {name}: {e}"
+        else:
+            raise AssertionError(
+                f"Expected to raise exception while parsing corrupted ledger chunk {name}"
+            )
 
         # NB: cleanup() is deliberately skipped if an assertion fails, so the corrupted files can be inspected
         temp_dir.cleanup()
@@ -3430,8 +4230,9 @@ def test_join_time_snapshot_fetch_failure(network, args):
 
     # Ensure at least one committed snapshot exists so that joining nodes
     # can be given one (startup_seqno > 0).
-    network.txs.issue(network, number_txs=args.snapshot_tx_interval * 2)
-    network.get_committed_snapshots(primary)
+    target = network.txs.issue(network, number_txs=1)
+    primary.trigger_snapshot()
+    primary.wait_for_snapshot(target.seqno)
 
     # Full reconfigure so every remaining node has startup_seqno > 0
     # (otherwise a redirect to the primary would let the joiner succeed).
@@ -3520,11 +4321,12 @@ def test_error_message_on_failure_to_fetch_snapshot(network, args):
     )
     network.trust_node(new_node, args)
 
-    # Issue enough transactions to trigger a new snapshot on the primary.
+    # Explicitly trigger a snapshot after the new node has joined.
     # The snapshot_evidence hook on new_node then schedules BackupSnapshotFetch,
     # which exhausts its 3 attempts (all HTTP 404) and logs "giving up".
-    network.txs.issue(network, number_txs=args.snapshot_tx_interval * 2)
-    network.get_committed_snapshots(primary)
+    target = network.txs.issue(network, number_txs=1)
+    primary.trigger_snapshot()
+    primary.wait_for_snapshot(target.seqno)
 
     _assert_snapshot_fetch_failure_messages(new_node, timeout_s=30)
 
@@ -3534,28 +4336,46 @@ def test_backup_snapshot_fetch(network, args):
     backups = network.find_backups()
     assert len(backups) > 0, "Expected at least one backup node"
 
-    # Issue enough transactions to trigger snapshot generation
-    # The primary will create a snapshot after snapshot_tx_interval txs
-    LOG.info("Issuing transactions to trigger snapshot generation")
-    network.txs.issue(network, number_txs=args.snapshot_tx_interval * 2)
+    chunk_size = 4 * 1024 * 1024
+    entry_size = 100000
+    target = network.txs.issue(
+        network,
+        number_txs=chunk_size // entry_size + 1,
+        msg="X" * entry_size,
+        send_private=False,
+        log_capture=[],
+    )
+    primary.trigger_snapshot()
 
     # Wait for committed snapshots on the primary, and use those as expected
     # snapshot files on backups.
     LOG.info("Waiting for committed snapshot on primary")
-    primary_snapshots_dir = network.get_committed_snapshots(primary)
-    expected_snapshot_sizes = {
-        snapshot_name: os.path.getsize(
-            os.path.join(primary_snapshots_dir, snapshot_name)
-        )
-        for snapshot_name in os.listdir(primary_snapshots_dir)
-        if ccf.ledger.is_snapshot_file_committed(snapshot_name)
-    }
+    latest_snapshot_path = primary.wait_for_snapshot(target.seqno)
+    assert os.path.getsize(latest_snapshot_path) > chunk_size, latest_snapshot_path
+    expected_snapshots = {}
+    for path in primary.get_snapshots(include_read_only=True):
+        with open(path, "rb") as snapshot_file:
+            expected_snapshots[os.path.basename(path)] = snapshot_file.read()
 
     assert (
-        len(expected_snapshot_sizes) > 0
-    ), f"No committed snapshots found in {primary_snapshots_dir}"
+        len(expected_snapshots) > 0
+    ), f"No committed snapshots found on primary {primary.local_node_id}"
 
+    interface = primary.host.rpc_interfaces[infra.interfaces.FILE_SERVING_RPC_INTERFACE]
+    primary_address = infra.interfaces.make_address(
+        interface.public_host, interface.public_port
+    )
     for backup in backups:
+        with backup.client(
+            interface_name=infra.interfaces.FILE_SERVING_RPC_INTERFACE
+        ) as c:
+            r = c.head(f"/node/snapshot?since={target.seqno}", allow_redirects=False)
+            assert r.status_code == http.HTTPStatus.PERMANENT_REDIRECT, r
+            assert (
+                r.headers["location"]
+                == f"https://{primary_address}/node/snapshot?since={target.seqno}"
+            ), r.headers
+
         backup_snapshots_dir = os.path.join(
             backup.remote.remote.root, backup.remote.snapshots_dir_name
         )
@@ -3563,7 +4383,8 @@ def test_backup_snapshot_fetch(network, args):
             f"Checking backup {backup.local_node_id} snapshots in {backup_snapshots_dir}"
         )
 
-        for snapshot_name, expected_size in expected_snapshot_sizes.items():
+        for snapshot_name, expected_data in expected_snapshots.items():
+            expected_size = len(expected_data)
             snapshot_path = os.path.join(backup_snapshots_dir, snapshot_name)
             timeout_s = 10
             end_time = time.time() + timeout_s
@@ -3571,6 +4392,10 @@ def test_backup_snapshot_fetch(network, args):
                 if os.path.exists(snapshot_path):
                     actual_size = os.path.getsize(snapshot_path)
                     if actual_size == expected_size:
+                        with open(snapshot_path, "rb") as snapshot_file:
+                            assert (
+                                snapshot_file.read() == expected_data
+                            ), f"Backup {backup.local_node_id} fetched different bytes for {snapshot_name}"
                         LOG.info(
                             f"Backup {backup.local_node_id}: found {snapshot_name} with expected size {expected_size} bytes"
                         )
@@ -3641,7 +4466,10 @@ def test_backup_snapshot_fetch_max_size(network, args):
         ), f"Expected snapshot directory {snapshot_dir} to exist"
 
     assert_no_snapshot_is_present()
-    network.txs.issue(network, number_txs=args.snapshot_tx_interval * 2)
+    target = network.txs.issue(network, number_txs=1, msg="X" * 2048)
+    primary.trigger_snapshot()
+    snapshot_path = primary.wait_for_snapshot(target.seqno)
+    assert os.path.getsize(snapshot_path) > 1024, snapshot_path
     assert_no_snapshot_is_present()
     expected_log_message = "Failed writing received data to disk/application"
     out_path, _ = new_node.get_logs()
@@ -3656,12 +4484,9 @@ def test_backup_snapshot_fetch_max_size(network, args):
             )
 
 
-def test_join_idempotency_short_circuits_on_backup(network, args):
-    # Verify that once the primary has registered a joining identity as
-    # PENDING, a subsequent /node/join request from the same TLS identity
-    # sent to a backup is short-circuited via check_node_exists
-    # (src/node/rpc/node_frontend.h:486-524) and answered locally with
-    # 200 + node_status=PENDING -- no redirect, no duplicate add_node.
+def test_join_idempotency_on_backup(network, args):
+    # Pending retries must reach the primary to refresh their expiration
+    # timestamp. With expiration disabled, backups can answer locally.
     #
     # The C++ joiner cannot exercise this path: after the first 308 it
     # permanently retargets the primary (node_state.h:1144), so its retries
@@ -3673,7 +4498,7 @@ def test_join_idempotency_short_circuits_on_backup(network, args):
     # Skipped on snp because we cannot synthesize a valid SNP quote.
     if infra.platform_detection.get_platform() == "snp":
         LOG.warning(
-            "Skipping test_join_idempotency_short_circuits_on_backup on snp: "
+            "Skipping test_join_idempotency_on_backup on snp: "
             "cannot synthesize a valid SNP quote for raw Python join."
         )
         return
@@ -3682,8 +4507,8 @@ def test_join_idempotency_short_circuits_on_backup(network, args):
     assert backups, "Test requires at least one backup"
     backup = backups[0]
 
-    # Generate a fresh synthetic identity once and reuse it across all three
-    # POSTs. add_node binds the virtual quote to the joiner's public key
+    # Reuse a fresh synthetic identity across all join attempts.
+    # add_node binds the virtual quote to the joiner's public key
     # (src/node/quote.cpp:122-132 verify_quoted_node_public_key).
     priv_pem, _ = infra.crypto.generate_ec_keypair()
     cert_pem = infra.crypto.generate_cert(priv_pem, cn="fake_joiner")
@@ -3719,15 +4544,28 @@ def test_join_idempotency_short_circuits_on_backup(network, args):
     # so that its check_node_exists lookup succeeds on the second attempt.
     network.wait_for_all_nodes_to_commit(primary)
 
-    # --- Attempt 2: POST to SAME backup, expect 200 + Pending (early-exit) ---
+    # Retry the same identity after its Pending entry reaches the backup.
     r2, _ = network.fake_join(backup, kp)
-    assert r2.status_code == http.HTTPStatus.OK, (
-        f"Backup must short-circuit and return 200 on second attempt, "
-        f"got {r2.status_code}: {r2.body.text()}"
+    expiration_enabled = (
+        infra.e2e_args._convert_time_string(args.pending_node_timeout, "s") > 0
     )
+    if expiration_enabled:
+        assert r2.status_code == http.HTTPStatus.PERMANENT_REDIRECT, (
+            f"Backup must redirect Pending retries to refresh their timestamp, "
+            f"got {r2.status_code}: {r2.body.text()}"
+        )
+        retry_location = next(
+            (v for k, v in r2.headers.items() if k.lower() == "location"), None
+        )
+        assert retry_location == location, (retry_location, location)
+        r2, _ = network.fake_join(primary, kp)
+
+    assert (
+        r2.status_code == http.HTTPStatus.OK
+    ), f"Pending retry must succeed, got {r2.status_code}: {r2.body.text()}"
     assert not any(
         k.lower() == "location" for k in r2.headers
-    ), "Short-circuit response must not include a Location header"
+    ), "Successful Pending response must not include a Location header"
     body2 = r2.body.json()
     assert body2["node_status"] == "Pending", body2
     assert body2["node_id"] == joined_node_id, (
@@ -3738,8 +4576,7 @@ def test_join_idempotency_short_circuits_on_backup(network, args):
         body2.get("network_info") is None
     ), "PENDING response must not include network_info"
 
-    # Log assertions: backup logged BOTH branches; backup did not run add_node;
-    # primary ran add_node exactly once for this id.
+    # The backup must not add nodes, and retries must not duplicate entries.
     backup_out, _ = backup.get_logs()
     primary_out, _ = primary.get_logs()
     with open(backup_out, encoding="utf-8") as backup_output:
@@ -3766,11 +4603,12 @@ def test_join_idempotency_short_circuits_on_backup(network, args):
     network.consortium.retire_node_by_id(primary, joined_node_id)
 
 
-def run_backup_snapshot_download(const_args):
+def _run_backup_snapshot_download(
+    const_args, label_suffix, tests, snapshot_tx_interval=30
+):
     args = copy.deepcopy(const_args)
-    args.label += "_backup_snapshot_download"
-    # Use a small snapshot interval to trigger snapshots quickly
-    args.snapshot_tx_interval = 30
+    args.label += label_suffix
+    args.snapshot_tx_interval = snapshot_tx_interval
     args.nodes = infra.e2e_args.max_nodes(args, f=0)
     with infra.network.network(
         args.nodes,
@@ -3780,11 +4618,51 @@ def run_backup_snapshot_download(const_args):
         txs=app.LoggingTxs("user0"),
     ) as network:
         network.start_and_open(args, backup_snapshot_fetch_enabled=True)
-        test_backup_snapshot_fetch(network, args)
-        test_backup_snapshot_fetch_max_size(network, args)
-        test_join_idempotency_short_circuits_on_backup(network, args)
-        test_join_time_snapshot_fetch_failure(network, args)
-        test_error_message_on_failure_to_fetch_snapshot(network, args)
+        for test in tests:
+            test(network, args)
+
+
+# Each group below brings up its own network and runs concurrently with the
+# others. Every test starts by finding the primary and issuing its own
+# transactions, so none of them depend on the others.
+def run_backup_snapshot_download(const_args):
+    # Do not race the explicit snapshot with intermediate automatic snapshots.
+    _run_backup_snapshot_download(
+        const_args,
+        "_backup_snapshot_download",
+        [test_backup_snapshot_fetch],
+        snapshot_tx_interval=10000,
+    )
+
+
+def run_backup_snapshot_download_limits(const_args):
+    args = copy.deepcopy(const_args)
+    args.pending_node_timeout = "1h"
+    _run_backup_snapshot_download(
+        args,
+        "_backup_snapshot_limits",
+        [
+            test_backup_snapshot_fetch_max_size,
+            test_join_idempotency_on_backup,
+        ],
+    )
+    args.pending_node_timeout = "0s"
+    _run_backup_snapshot_download(
+        args,
+        "_join_idempotency_cleanup_disabled",
+        [test_join_idempotency_on_backup],
+    )
+
+
+def run_backup_snapshot_download_failures(const_args):
+    _run_backup_snapshot_download(
+        const_args,
+        "_backup_snapshot_failures",
+        [
+            test_join_time_snapshot_fetch_failure,
+            test_error_message_on_failure_to_fetch_snapshot,
+        ],
+    )
 
 
 def run_propose_request_vote(const_args):
@@ -3808,12 +4686,7 @@ def run_propose_request_vote(const_args):
             original_primary, original_term = network.find_primary()
 
             LOG.info("Waiting for initial snapshot")
-            network.get_committed_snapshots(
-                original_primary,
-                target_seqno=1,
-                force_txs=False,
-                wait_for_target_seqno=True,
-            )
+            original_primary.wait_for_snapshot(1)
             network.wait_for_node_commit_sync(timeout=16)
 
             original_primary.remote.remote.proc.send_signal(signal.SIGTERM)
@@ -3861,29 +4734,11 @@ def run_time_based_snapshotting(const_args):
             net.start_and_open(inner_args)
             yield net
 
-    def get_committed_snapshot_files(net):
-        primary, _ = net.find_primary()
-        snapshots_dirs = [
-            os.path.join(primary.remote.remote.root, primary.remote.snapshots_dir_name)
-        ]
-        if primary.remote.read_only_snapshots_dir_name is not None:
-            snapshots_dirs.append(
-                os.path.join(
-                    primary.remote.remote.root,
-                    primary.remote.read_only_snapshots_dir_name,
-                )
-            )
-
-        snapshots = set()
-        for snapshots_dir in snapshots_dirs:
-            if not os.path.isdir(snapshots_dir):
-                continue
-
-            for snapshot_name in os.listdir(snapshots_dir):
-                if ccf.ledger.is_snapshot_file_committed(snapshot_name):
-                    snapshots.add(snapshot_name)
-
-        return snapshots
+    def snapshot_names(node):
+        return {
+            os.path.basename(path)
+            for path in node.get_snapshots(include_read_only=True)
+        }
 
     # Pattern for these tests:
     # 1. wait for any startup triggered txs to commit and net to settle
@@ -3894,15 +4749,15 @@ def run_time_based_snapshotting(const_args):
     def run_low():
         with net_with_min_tx("_low", 0) as net:
             time.sleep(1)
-            net.get_committed_snapshots(
-                net.find_primary()[0],
-                force_txs=False,
-                wait_for_target_seqno=True,
-                timeout=5,
-            )
-            baseline = get_committed_snapshot_files(net)
+            primary, _ = net.find_primary()
+            with primary.client() as c:
+                target = TxID.from_str(
+                    c.get("/node/commit").body.json()["transaction_id"]
+                )
+            primary.wait_for_snapshot(target.seqno, timeout=5)
+            baseline = snapshot_names(primary)
             time.sleep(10)
-            final = get_committed_snapshot_files(net)
+            final = snapshot_names(primary)
             assert (
                 len(final - baseline) >= 8
             ), f"With min_tx_interval set to 0 we expect snapshots to be generated at around 1 per second, but got {final} snapshots 10s after a baseline of {baseline}, with {final - baseline} new snapshots seen over the test."
@@ -3910,18 +4765,18 @@ def run_time_based_snapshotting(const_args):
     def run_exact():
         with net_with_min_tx("_exact", 2) as net:
             time.sleep(1)
-            try:
-                net.get_committed_snapshots(
-                    net.find_primary()[0],
-                    force_txs=False,
-                    wait_for_target_seqno=True,
-                    timeout=5,
+            primary, _ = net.find_primary()
+            with primary.client() as c:
+                target = TxID.from_str(
+                    c.get("/node/commit").body.json()["transaction_id"]
                 )
+            try:
+                primary.wait_for_snapshot(target.seqno, timeout=5)
             except TimeoutError:
                 pass
-            baseline = get_committed_snapshot_files(net)
+            baseline = snapshot_names(primary)
             time.sleep(10)
-            final = get_committed_snapshot_files(net)
+            final = snapshot_names(primary)
             assert (
                 final == baseline
             ), f"With min_tx_interval set to 2 we expect no snapshots to be generated without transactions, but got {final} snapshots 10s after a baseline of {baseline}, with {final - baseline} new snapshots seen over the test."
@@ -3929,38 +4784,32 @@ def run_time_based_snapshotting(const_args):
     def run_high():
         with net_with_min_tx("_high", 10) as net:
             time.sleep(1)
-            try:
-                net.get_committed_snapshots(
-                    net.find_primary()[0],
-                    force_txs=False,
-                    wait_for_target_seqno=True,
-                    timeout=5,
+            primary, _ = net.find_primary()
+            with primary.client() as c:
+                target = TxID.from_str(
+                    c.get("/node/commit").body.json()["transaction_id"]
                 )
+            try:
+                primary.wait_for_snapshot(target.seqno, timeout=5)
             except TimeoutError:
                 pass
-            baseline = get_committed_snapshot_files(net)
+            baseline = snapshot_names(primary)
             time.sleep(10)
-            final = get_committed_snapshot_files(net)
+            final = snapshot_names(primary)
             assert (
                 final == baseline
             ), f"With min_tx_interval set to 10 we expect no snapshots to be generated without transactions, but got {final} snapshots 10s after a baseline of {baseline}, with {final - baseline} new snapshots seen over the test."
 
             tx_id = net.txs.issue(net, number_txs=1)
-            baseline = get_committed_snapshot_files(net)
+            baseline = snapshot_names(primary)
             time.sleep(10)
-            final = get_committed_snapshot_files(net)
+            final = snapshot_names(primary)
             assert (
                 final == baseline
             ), f"With min_tx_interval set to 10 and we expect no snapshots to be generated with only one extra tx, but got {final} snapshots 10s after a baseline of {baseline}, and in total saw {final - baseline} new snapshots over the test."
 
             net.txs.issue(net, number_txs=20)
-            primary, _ = net.find_primary()
-            net.get_committed_snapshots(
-                primary,
-                target_seqno=tx_id.seqno,
-                force_txs=False,
-                wait_for_target_seqno=True,
-            )
+            primary.wait_for_snapshot(tx_id.seqno)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         futures = [
@@ -4015,8 +4864,10 @@ def run_snapshot_persistence_across_primary_failure(const_args):
         elapsed = time.time() - start_time
         snapshots = set()
         for node in net.nodes:
-            snapshots_dir = net.get_committed_snapshots(node, force_txs=False)
-            snapshots = snapshots.union(set(os.listdir(snapshots_dir)))
+            snapshots.update(
+                os.path.basename(path)
+                for path in node.get_snapshots(include_read_only=True)
+            )
 
         total_snapshots = len(snapshots)
 
@@ -4286,6 +5137,30 @@ def run_backup_snapshot_cleanup(const_args):
         test_backup_snapshot_cleanup(network, args)
 
 
+def copy_ledger_chunk_to_read_only_dir(src, dst, mutate=None):
+    """
+    Copy a ledger chunk into a read-only ledger directory without exposing
+    a partial or transient copy under its final name. Ledger cleanup deletes
+    the source as soon as a digest-identical copy is visible in the read-only
+    directory, so the copy is published atomically once the source is no
+    longer needed and, if a mutate callback is given, only after the callback
+    has been applied to the temporary copy.
+    """
+    with tempfile.NamedTemporaryFile(
+        dir=os.path.dirname(dst), delete=False
+    ) as tmp_file:
+        tmp_path = tmp_file.name
+
+    try:
+        shutil.copyfile(src, tmp_path)
+        if mutate is not None:
+            mutate(tmp_path)
+        os.replace(tmp_path, dst)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
 def test_max_committed_ledger_chunk_files(network, args, read_only_ledger_dir):
     """
     Verify that the periodic cleanup timer deletes committed ledger chunks
@@ -4312,7 +5187,8 @@ def test_max_committed_ledger_chunk_files(network, args, read_only_ledger_dir):
             if f.startswith("ledger_") and ccf.ledger.is_ledger_chunk_committed(f):
                 dst = os.path.join(read_only_ledger_dir, f)
                 if not os.path.exists(dst):
-                    shutil.copy2(os.path.join(main_ledger_dir, f), dst)
+                    src = os.path.join(main_ledger_dir, f)
+                    copy_ledger_chunk_to_read_only_dir(src, dst)
 
     def wait_for_cleanup(max_count, timeout=15):
         end_time = time.time() + timeout
@@ -4386,9 +5262,8 @@ def run_max_committed_ledger_chunk_files(const_args):
             main_ledger_dir = primary.get_main_ledger_dir()
             for f in os.listdir(main_ledger_dir):
                 if f.startswith("ledger_") and ccf.ledger.is_ledger_chunk_committed(f):
-                    shutil.copy2(
-                        os.path.join(main_ledger_dir, f),
-                        os.path.join(tmp_dir, f),
+                    copy_ledger_chunk_to_read_only_dir(
+                        os.path.join(main_ledger_dir, f), os.path.join(tmp_dir, f)
                     )
 
             test_max_committed_ledger_chunk_files(network, args, tmp_dir)
@@ -4441,7 +5316,7 @@ def test_ledger_chunk_cleanup_with_read_only_dir(network, args):
     for f in committed[:num_to_backup]:
         src = os.path.join(main_ledger_dir, f)
         dst = os.path.join(read_only_ledger_dir, f)
-        shutil.copy2(src, dst)
+        copy_ledger_chunk_to_read_only_dir(src, dst)
         backed_up.append(f)
         LOG.info(f"Backed up {f} to read-only dir")
 
@@ -4528,18 +5403,21 @@ def test_ledger_chunk_cleanup_digest_mismatch(network, args):
         LOG.warning("Not enough committed chunks to test cleanup, skipping")
         return network
 
-    # Copy oldest chunk to read-only dir, but corrupt it
+    # Copy oldest chunk to read-only dir, but corrupt it. The corruption is
+    # applied before the copy is published under its final name: a transient
+    # digest-identical copy would legitimately allow cleanup to delete the
+    # source, making the assertion below fail spuriously.
     target_chunk = committed[0]
     src = os.path.join(main_ledger_dir, target_chunk)
     dst = os.path.join(read_only_ledger_dir, target_chunk)
-    shutil.copy2(src, dst)
 
-    # Corrupt the read-only copy by flipping a byte
-    with open(dst, "r+b") as f:
-        f.seek(0)
-        original_byte = f.read(1)
-        f.seek(0)
-        f.write(bytes([original_byte[0] ^ 0xFF]))
+    def flip_first_byte(path):
+        with open(path, "r+b") as f:
+            original_byte = f.read(1)
+            f.seek(0)
+            f.write(bytes([original_byte[0] ^ 0xFF]))
+
+    copy_ledger_chunk_to_read_only_dir(src, dst, mutate=flip_first_byte)
 
     LOG.info(f"Corrupted read-only copy of {target_chunk}")
 
@@ -4596,7 +5474,8 @@ def test_post_snapshot_chunks_retained(network, args, read_only_ledger_dir):
             if f.startswith("ledger_") and ccf.ledger.is_ledger_chunk_committed(f):
                 dst = os.path.join(read_only_ledger_dir, f)
                 if not os.path.exists(dst):
-                    shutil.copy2(os.path.join(main_ledger_dir, f), dst)
+                    src = os.path.join(main_ledger_dir, f)
+                    copy_ledger_chunk_to_read_only_dir(src, dst)
 
     def get_latest_committed_snapshot_seqno():
         best = None
@@ -4715,10 +5594,9 @@ def run_post_snapshot_chunk_retention(const_args):
             main_ledger_dir = primary.get_main_ledger_dir()
             for f in os.listdir(main_ledger_dir):
                 if f.startswith("ledger_") and ccf.ledger.is_ledger_chunk_committed(f):
-                    shutil.copy2(
-                        os.path.join(main_ledger_dir, f),
-                        os.path.join(tmp_dir, f),
-                    )
+                    src = os.path.join(main_ledger_dir, f)
+                    dst = os.path.join(tmp_dir, f)
+                    copy_ledger_chunk_to_read_only_dir(src, dst)
 
             test_post_snapshot_chunks_retained(network, args, tmp_dir)
 
@@ -4750,22 +5628,21 @@ def run_ledger_cleanup_no_read_only_dir_check(const_args):
 
         node = network.nodes[0]
         expected_msg = (
-            "files_cleanup.max_committed_ledger_chunks requires at least one "
+            "Exception in ccf::run: files_cleanup.max_committed_ledger_chunks "
+            "requires at least one "
             "ledger.read_only_directories entry"
         )
-        _, err_path = node.get_logs()
-        found = False
-        if err_path is not None:
-            with open(err_path, "r") as f:
-                for line in f:
-                    if expected_msg in line:
-                        found = True
-                        break
-        if not found:
-            raise AssertionError(
-                "Expected node error message about missing read-only ledger "
-                "directory when max_committed_ledger_chunks is configured"
-            )
+        out_path, _ = node.get_logs()
+        with open(out_path, encoding="utf-8") as f:
+            output = f.read()
+        error_index = output.find(expected_msg)
+        cleanup_index = output.find("cleanup iteration(s)")
+        assert 0 <= error_index < cleanup_index, (
+            "Expected missing read-only ledger directory error before final "
+            f"cleanup:\n{output}"
+        )
+        assert "Created new node" not in output, output
+        assert "Entering event loop" not in output, output
 
         LOG.success(
             "Node correctly refused to start without read-only ledger directory"
@@ -4801,33 +5678,151 @@ def run_ledger_chunk_cleanup_tests(const_args):
             test_ledger_chunk_cleanup_digest_mismatch(network, args)
 
 
-def run(args):
+@reqs.description("Pending node entries expire after the configured timeout")
+def test_pending_node_expiration(network, args, failover=False):
+    primary, _ = network.find_primary()
+    pending_node = network.create_node()
+    network.join_node(
+        pending_node,
+        args.package,
+        args,
+        target_node=primary,
+        from_snapshot=False,
+    )
+
+    with primary.client() as c:
+        r = c.get(f"/node/network/nodes/{pending_node.node_id}")
+        assert r.status_code == http.HTTPStatus.OK, r
+        assert r.body.json()["status"] == "Pending", r.body.json()
+
+    pending_node.stop()
+
+    if failover:
+        network.wait_for_all_nodes_to_commit(primary)
+        primary.stop()
+        primary, _ = network.wait_for_new_primary(primary)
+
+    timeout_s = infra.e2e_args._convert_time_string(args.pending_node_timeout, "s")
+    end_time = time.time() + 3 * timeout_s
+    with primary.client() as c:
+        while time.time() < end_time:
+            r = c.get(f"/node/network/nodes/{pending_node.node_id}")
+            if r.status_code == http.HTTPStatus.NOT_FOUND:
+                break
+            assert r.status_code == http.HTTPStatus.OK, r
+            assert r.body.json()["status"] == "Pending", r.body.json()
+            time.sleep(0.1)
+        else:
+            raise TimeoutError(f"Pending node {pending_node.node_id} was not removed")
+
+    return network
+
+
+def run_pending_node_expiration(const_args):
+    args = copy.deepcopy(const_args)
+    args.label += "_pending_node_expiration"
+    args.nodes = infra.e2e_args.min_nodes(args, f=1)
+    args.pending_node_timeout = "10s"
+
+    with infra.network.network(
+        args.nodes,
+        args.binary_dir,
+        args.debug_nodes,
+        pdb=args.pdb,
+        txs=app.LoggingTxs("user0"),
+    ) as network:
+        network.start_and_open(args)
+        test_pending_node_expiration(network, args)
+
+        primary, _ = network.find_primary()
+        network.consortium.set_all_nodes_certificate_validity(
+            primary,
+            datetime.now(UTC),
+            args.maximum_node_certificate_validity_days,
+        )
+        network.wait_for_all_nodes_to_commit(primary)
+        test_pending_node_expiration(network, args)
+        test_pending_node_expiration(network, args, failover=True)
+
+        primary, _ = network.find_primary()
+        network.stop_all_nodes(skip_verification=True)
+
+    # Expired Pending nodes are removed along with an endorsed certificate
+    # they never had, which full offline verification must accept
+    validator = ccf.ledger.LedgerValidator()
+
+    # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+    class NodeCertificates(dict):
+        def pop(self, key, default=None):
+            return super().pop(key, default)
+
+    validator.node_certificates = NodeCertificates(validator.node_certificates)
+    # END SDK 7.0.18 compatibility.
+    ledger = ccf.ledger.Ledger(
+        primary.remote.ledger_paths(),
+        committed_only=False,
+        contiguous_suffix=True,
+    )
+    for chunk in ledger:
+        for tx in chunk:
+            validator.add_transaction(tx)
+    LOG.info(f"Verified ledger until {validator.last_verified_txid()}")
+
+
+# The operations tests below are split into groups which are run
+# concurrently, as separate ConcurrentRunner sub-tests (see tests/schema.py).
+# Each group runs its own tests sequentially, so tests which share a workspace
+# label must stay within a single group. Keep the groups roughly balanced, as
+# the slowest group bounds the total run time.
+
+
+def run_offline_ledger_tools(args):
     run_ledger_viz_test(args)
     run_split_ledger_test(args)
-    run_max_uncommitted_tx_count(args)
     run_file_operations(args)
+    run_read_ledger_on_testdata(args)
+    run_merkle_verification_level(args)
+
+
+def run_snapshot_manual_and_retention(args):
     run_forced_snapshot_while_opening(args)
     run_manual_snapshot_tests(args)
     run_max_retained_snapshot_files(args)
     run_backup_snapshot_cleanup(args)
+
+
+def run_ledger_chunk_operations(args):
+    run_max_uncommitted_tx_count(args)
     run_max_committed_ledger_chunk_files(args)
     run_post_snapshot_chunk_retention(args)
     run_ledger_cleanup_no_read_only_dir_check(args)
     run_ledger_chunk_cleanup_tests(args)
+
+
+def run_node_config_checks(args):
     run_tls_san_checks(args)
     run_tls_san_join_mismatch(args)
     run_config_timeout_check(args)
+    run_pending_node_expiration(args)
     run_configuration_file_checks(args)
+    run_limit_config_checks(args)
     run_pid_file_check(args)
     run_preopen_readiness_check(args)
     run_sighup_check(args)
     run_service_subject_name_check(args)
+    run_empty_ledger_dir_check(args)
+    run_propose_request_vote(args)
+
+
+def run_cose_checks(args):
     run_cose_signatures_config_check(args)
     run_late_mounted_ledger_check(args)
-    run_empty_ledger_dir_check(args)
-    run_read_ledger_on_testdata(args)
-    run_merkle_verification_level(args)
-    run_propose_request_vote(args)
-    run_time_based_snapshotting(args)
-    run_snapshot_persistence_across_primary_failure(args)
     run_cose_only_mode_upgrade(args)
+
+
+def run_time_based_snapshots(args):
+    run_time_based_snapshotting(args)
+
+
+def run_snapshot_persistence(args):
+    run_snapshot_persistence_across_primary_failure(args)

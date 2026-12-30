@@ -42,9 +42,10 @@ namespace ccf::js::extensions
       js::core::Context& jsctx =
         *reinterpret_cast<js::core::Context*>(JS_GetContextOpaque(ctx));
 
-      size_t quote_size = 0;
-      uint8_t* quote = JS_GetArrayBuffer(ctx, &quote_size, argv[0]);
-      if (quote == nullptr)
+      // Copied up-front, as verifySnpAttestation does: script can free or
+      // reallocate an ArrayBuffer's backing store.
+      auto quote = jsctx.copy_array_buffer(argv[0]);
+      if (!quote.has_value())
       {
         return ccf::js::core::constants::Exception;
       }
@@ -52,20 +53,17 @@ namespace ccf::js::extensions
       std::vector<uint8_t> endorsements;
       if (argc >= 2 && JS_IsUndefined(argv[1]) == 0)
       {
-        size_t endorsements_size = 0;
-        uint8_t* endorsements_array =
-          JS_GetArrayBuffer(ctx, &endorsements_size, argv[1]);
-        if (endorsements_array == nullptr)
+        auto endorsements_opt = jsctx.copy_array_buffer(argv[1]);
+        if (!endorsements_opt.has_value())
         {
           return ccf::js::core::constants::Exception;
         }
-        endorsements.assign(
-          endorsements_array, endorsements_array + endorsements_size);
+        endorsements = std::move(*endorsements_opt);
       }
 
       QuoteInfo quote_info = {};
       quote_info.format = QuoteFormat::intel_tdx_v1;
-      quote_info.quote = std::vector<uint8_t>(quote, quote + quote_size);
+      quote_info.quote = std::move(*quote);
       quote_info.endorsements = std::move(endorsements);
 
       pal::tdx::Verdict verdict;
@@ -82,7 +80,7 @@ namespace ccf::js::extensions
       auto r = jsctx.new_obj();
       JS_CHECK_EXC(r);
 
-      // Field names match what libcnap emits, so a release policy written
+      // Field names match what libtav emits, so a release policy written
       // against a verdict reads the same whether it came from here or from the
       // CLI.
       auto launch_measurement =
@@ -124,7 +122,6 @@ namespace ccf::js::extensions
       JS_CHECK_SET(r.set_int64(
         "tcb_evaluation_data_number",
         static_cast<int64_t>(verdict.tcb_evaluation_data_number)));
-      JS_CHECK_SET(r.set_bool("degraded", verdict.degraded));
 
       auto advisories = jsctx.new_array();
       JS_CHECK_EXC(advisories);

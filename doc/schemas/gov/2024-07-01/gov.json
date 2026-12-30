@@ -1833,7 +1833,6 @@
       "required": [
         "jsModule",
         "jsFunction",
-        "forwardingRequired",
         "authnPolicies",
         "mode",
         "openApi"
@@ -2159,6 +2158,10 @@
           "$ref": "#/definitions/ServiceState.pem",
           "description": "The current service identity. This is the public face of a secret key shared only by the nodes within the service, and should be used to authenticate TLS sessions with this service."
         },
+        "pqCertificate": {
+          "$ref": "#/definitions/ServiceState.pem",
+          "description": "The current ML-DSA service certificate, issued with the same subject as the service identity. Omitted if the service has no ML-DSA identity."
+        },
         "recoveryCount": {
           "$ref": "#/definitions/safeuint",
           "description": "Records how many predecessors this service has. While the service identity certificate will change on any recovery, this allows users to determine exactly how many such recoveries have occurred."
@@ -2351,40 +2354,75 @@
         },
         "tcbPolicies": {
           "type": "object",
-          "description": "TCB floors keyed by FMSPC, the Intel platform model identifier. The empty key is the default applied to any platform without its own entry.",
+          "description": "TCB floors keyed by FMSPC, the Intel platform model identifier. The empty key is the default applied to any platform without its own entry. A node whose platform has no entry cannot join unless there is a default.",
           "additionalProperties": {
             "$ref": "#/definitions/ServiceState.TdxTcbPolicy"
+          }
+        },
+        "runtimeMeasurements": {
+          "type": "array",
+          "description": "Acceptable (MRTD, RTMR0, RTMR1, RTMR2) tuples, each as \"<mrtd>:<rtmr0>:<rtmr1>:<rtmr2>\" in lowercase hex. RTMR0 measures what the host gives the guest before it boots, including its ACPI tables, and differs with the guest's size. RTMR1 measures the guest kernel and RTMR2 its command line; a node must present one of these as well as an acceptable MRTD and MRCONFIGID.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{96}:[a-f0-9]{96}:[a-f0-9]{96}:[a-f0-9]{96}$"
           }
         }
       },
       "required": [
         "measurements",
         "configId",
-        "tcbPolicies"
+        "tcbPolicies",
+        "runtimeMeasurements"
       ]
+    },
+    "ServiceState.TdxQuoteInfo": {
+      "type": "object",
+      "description": "Attestation information for Intel TDX Trust Domains.",
+      "properties": {
+        "quote": {
+          "type": "string",
+          "format": "byte",
+          "description": "Base-64 encoded TDX quote."
+        },
+        "endorsements": {
+          "type": "string",
+          "format": "byte",
+          "description": "Base-64 encoded endorsements of the quote: a JSON object with the Intel collateral that the node sent with its quote (collateral) and the channel it came from (channel). Empty if the node sent none."
+        }
+      },
+      "required": [
+        "quote",
+        "endorsements"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/ServiceState.QuoteInfo"
+        }
+      ],
+      "x-ms-discriminator-value": "Intel_TDX_v1"
     },
     "ServiceState.TdxTcbPolicy": {
       "type": "object",
       "description": "The floor a joining Intel TDX node's platform must meet, set by the consortium rather than by each node's own configuration.",
       "properties": {
-        "minimumTcbEvaluationDataNumber": {
+        "minimum_tcb_evaluation_data_number": {
           "type": "integer",
           "description": "Minimum acceptable Intel tcbEvaluationDataNumber. Intel increments this on every TCB recovery, so it is monotonic and expresses 'collateral at least this recent' in a way a status string cannot."
         },
-        "acceptedTcbStatuses": {
+        "accepted_tcb_statuses": {
           "type": "array",
           "description": "TCB statuses a joining node may present. Empty means UpToDate only.",
           "items": {
             "type": "string"
           }
         },
-        "tcbChannel": {
+        "tcb_channel": {
           "type": "string",
           "enum": [
             "standard",
             "early"
           ],
-          "description": "The collateral channel a joining node must have been appraised against. The same quote can be UpToDate on one channel and OutOfDate on the other, so this is not left to the node."
+          "description": "The collateral channel a joining node must declare. Informational: Intel's signed collateral does not name its channel, so the declaration cannot be checked. Use minimum_tcb_evaluation_data_number to require recent collateral."
         }
       }
     },

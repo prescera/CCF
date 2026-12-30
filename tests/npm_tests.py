@@ -1,10 +1,10 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the Apache 2.0 License.
 #
-import hmac
-import itertools
 import hashlib
+import hmac
 import http
+import itertools
 import json
 import os
 import random
@@ -700,6 +700,8 @@ def test_npm_app(network, args):
 
         r = c.post("/app/isValidX509CertBundle", "garbage")
         assert not r.body.json(), r.body
+        r = c.post("/app/isValidX509CertBundle", "")
+        assert not r.body.json(), r.body
 
         priv_key_pem1, _ = infra.crypto.generate_rsa_keypair(2048)
         pem1 = infra.crypto.generate_cert(priv_key_pem1, cn="1", ca=True)
@@ -757,6 +759,12 @@ def test_npm_app(network, args):
         assert r.status_code == http.HTTPStatus.OK, r.status_code
         report_json = r.body.json()["attestation"]
         print(f"{report_json=}")
+        raw_report = b64decode(reference_quote["raw"])
+        expected_current_build = raw_report[0x1E8]
+        expected_current_minor = raw_report[0x1E9]
+        assert expected_current_build != expected_current_minor
+        assert report_json["current_build"] == expected_current_build
+        assert report_json["current_minor"] == expected_current_minor
         assert report_json[
             "report_data"
         ] == "7a6a68c0a2b85b8aae00ca04f644831680222f44167e5558a9e072b70c60e958" + (
@@ -1007,6 +1015,25 @@ def test_npm_app(network, args):
                 },
             )
             assert r.status_code == http.HTTPStatus.BAD_REQUEST, r.status_code
+
+        # Verifying a quote needs a node on Intel TDX, with a collateral bundle.
+        # Here, on other platforms, this checks that the call reaches the
+        # verifier and that its errors reach the application. The result for a
+        # valid quote is covered by tdx_admission_test.
+        LOG.info("Test verifyTdxAttestation")
+        sample = os.path.join(PARENT_DIR, "3rdparty", "test", "dcap-qvl")
+        with open(os.path.join(sample, "tdx_quote"), "rb") as f:
+            quote = b64encode(f.read()).decode()
+        with open(
+            os.path.join(sample, "tdx_quote_collateral.json"), encoding="utf-8"
+        ) as f:
+            envelope = {"collateral": json.load(f), "channel": "standard"}
+        endorsements = b64encode(json.dumps(envelope).encode()).decode()
+        for body in ({"quote": quote, "endorsements": endorsements}, {"quote": quote}):
+            r = c.post("/app/verifyTdxAttestation", body)
+            assert r.status_code == http.HTTPStatus.BAD_REQUEST, r.status_code
+            message = r.body.json()["error"]["message"]
+            assert message.startswith("Failed to verify Intel TDX attestation: "), r
 
         validate_openapi(c)
         generate_and_verify_jwk(c)

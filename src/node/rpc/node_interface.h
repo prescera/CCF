@@ -4,10 +4,10 @@
 
 #include "ccf/crypto/pem.h"
 #include "ccf/ds/quote_info.h"
+#include "ccf/node/configuration.h"
 #include "ccf/node_startup_state.h"
 #include "ccf/service/node_info_network.h"
 #include "ccf/service/tables/code_id.h"
-#include "common/configuration.h"
 #include "http/http_builder.h"
 #include "http/http_parser.h"
 #include "kv/store.h"
@@ -16,6 +16,7 @@
 #include "node/rpc/gov_effects_interface.h"
 #include "node/rpc/node_operation_interface.h"
 #include "node/session_metrics.h"
+#include "node/snapshot_verification_info.h"
 
 namespace ccf
 {
@@ -51,14 +52,16 @@ namespace ccf
       std::shared_ptr<NetworkIdentitySubsystemInterface>
         network_identity_subsystem) = 0;
     virtual ccf::kv::Version get_startup_snapshot_seqno() = 0;
+    virtual std::optional<SnapshotVerificationInfo>
+    get_recovery_snapshot_verification_info() = 0;
     virtual SessionMetrics get_session_metrics() = 0;
-    virtual size_t get_jwt_attempts() = 0;
     virtual ccf::crypto::Pem get_self_signed_certificate() = 0;
     virtual const ccf::COSESignaturesConfig& get_cose_signatures_config() = 0;
     virtual RecoveryDecisionProtocolSubsystem&
     get_recovery_decision_protocol() = 0;
     virtual void shuffle_sealed_shares(ccf::kv::Tx& tx) = 0;
-    [[nodiscard]] virtual const ccf::StartupConfig& get_node_config() const = 0;
+    [[nodiscard]] virtual const ccf::CCFConfig& get_node_config() const = 0;
+    [[nodiscard]] virtual const nlohmann::json& get_node_data() const = 0;
     virtual ccf::crypto::Pem get_network_cert() = 0;
     virtual void stop_notice() = 0;
     virtual bool has_received_stop_notice() = 0;
@@ -67,6 +70,5 @@ namespace ccf
     [[nodiscard]] virtual bool is_accessible_to_members() const = 0;
 
     virtual std::shared_ptr<ccf::kv::Store> get_store() = 0;
-    virtual ringbuffer::AbstractWriterFactory& get_writer_factory() = 0;
   };
 }

@@ -1,11 +1,52 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#![allow(dead_code)]
+#![forbid(unsafe_code)]
 
 use std::time::Duration;
+#[cfg(crypto_backend = "crypto_webcrypto")]
+use std::{future::Future, pin::Pin};
 
 use super::CertificateBackend;
+
+#[cfg(crypto_backend = "crypto_windows")]
+pub(crate) fn verify_certificate_path<Certificate>(
+    mut verify_signature: impl FnMut(&Certificate, &Certificate) -> super::Result<()>,
+    root_trust_anchor: &Certificate,
+    untrusted_chain: &[&Certificate],
+    leaf: &Certificate,
+) -> super::Result<()> {
+    let mut issuer = root_trust_anchor;
+    for subject in untrusted_chain.iter().copied().chain(std::iter::once(leaf)) {
+        verify_signature(issuer, subject)
+            .map_err(|error| format!("Certificate signature verification failed: {error}"))?;
+        issuer = subject;
+    }
+    Ok(())
+}
+
+#[cfg(crypto_backend = "crypto_webcrypto")]
+pub(crate) async fn verify_certificate_path_async<Certificate, F>(
+    mut verify_signature: F,
+    root_trust_anchor: &Certificate,
+    untrusted_chain: &[&Certificate],
+    leaf: &Certificate,
+) -> super::Result<()>
+where
+    F: for<'a> FnMut(
+        &'a Certificate,
+        &'a Certificate,
+    ) -> Pin<Box<dyn Future<Output = super::Result<()>> + 'a>>,
+{
+    let mut issuer = root_trust_anchor;
+    for subject in untrusted_chain.iter().copied().chain(std::iter::once(leaf)) {
+        verify_signature(issuer, subject)
+            .await
+            .map_err(|error| format!("Certificate signature verification failed: {error}"))?;
+        issuer = subject;
+    }
+    Ok(())
+}
 
 /// Iterates over a path with padded sliding windows.
 ///
@@ -558,7 +599,8 @@ mod tests {
         fn critical_extension_oids(cert: &Self::Certificate) -> Vec<String> {
             cert.extensions
                 .iter()
-                .filter_map(|(oid, critical)| critical.then(|| oid.clone()))
+                .filter(|(_, critical)| **critical)
+                .map(|(oid, _)| oid.clone())
                 .collect()
         }
     }

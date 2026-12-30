@@ -10,19 +10,21 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #define DOCTEST_CONFIG_NO_SHORT_MACRO_NAMES
+#include <algorithm>
 #include <doctest/doctest.h>
+#include <limits>
 #include <queue>
 #include <string>
+#include <string_view>
 #define FMT_HEADER_ONLY
 #include <fmt/format.h>
 
 constexpr auto request_0 = "{\"a_json_key\": \"a_json_value\"}";
 constexpr auto request_1 = "{\"another_json_key\": \"another_json_value\"}";
 
-std::vector<uint8_t> s_to_v(char const* s)
+std::vector<uint8_t> s_to_v(std::string_view s)
 {
-  const auto d = (const uint8_t*)s;
-  return std::vector<uint8_t>(d, d + strlen(s));
+  return {s.begin(), s.end()};
 }
 
 std::string to_lowercase(std::string s)
@@ -126,6 +128,113 @@ DOCTEST_TEST_CASE("Parsing error")
   DOCTEST_CHECK(sp.received.empty());
 }
 
+DOCTEST_TEST_CASE("Empty Transfer-Encoding")
+{
+  for (const auto whitespace : {"", " ", "\t", " \t"})
+  {
+    const auto headers = fmt::format(
+      "Transfer-Encoding:{}\r\nContent-Length: 4\r\n\r\nbody", whitespace);
+
+    {
+      http::SimpleRequestProcessor sp;
+      http::RequestParser p(sp);
+      const auto req = s_to_v(("POST / HTTP/1.1\r\n" + headers).c_str());
+      DOCTEST_CHECK_THROWS_WITH(
+        p.execute(req.data(), req.size()),
+        doctest::Contains("HPE_INVALID_TRANSFER_ENCODING"));
+      DOCTEST_CHECK(sp.received.empty());
+    }
+
+    {
+      http::SimpleResponseProcessor sp;
+      http::ResponseParser p(sp);
+      const auto res = s_to_v(("HTTP/1.1 200 OK\r\n" + headers).c_str());
+      DOCTEST_CHECK_THROWS_WITH(
+        p.execute(res.data(), res.size()),
+        doctest::Contains("HPE_INVALID_TRANSFER_ENCODING"));
+      DOCTEST_CHECK(sp.received.empty());
+    }
+  }
+}
+
+DOCTEST_TEST_CASE("Content-Length with optional whitespace")
+{
+  for (const auto value : {"4", " 4 ", "\t4\t", " \t4 \t"})
+  {
+    const auto headers = fmt::format("Content-Length:{}\r\n\r\nbody", value);
+    const auto body = s_to_v("body");
+
+    {
+      http::SimpleRequestProcessor sp;
+      http::RequestParser p(sp);
+      const auto req = s_to_v(("POST / HTTP/1.1\r\n" + headers).c_str());
+      DOCTEST_CHECK_NOTHROW(p.execute(req.data(), req.size()));
+      DOCTEST_REQUIRE(sp.received.size() == 1);
+      DOCTEST_CHECK(sp.received.front().body == body);
+    }
+
+    {
+      http::SimpleResponseProcessor sp;
+      http::ResponseParser p(sp);
+      const auto res = s_to_v(("HTTP/1.1 200 OK\r\n" + headers).c_str());
+      DOCTEST_CHECK_NOTHROW(p.execute(res.data(), res.size()));
+      DOCTEST_REQUIRE(sp.received.size() == 1);
+      DOCTEST_CHECK(sp.received.front().body == body);
+    }
+  }
+}
+
+DOCTEST_TEST_CASE("Connection close with optional whitespace")
+{
+  for (const auto whitespace : {"", " ", "\t", " \t"})
+  {
+    http::SimpleRequestProcessor sp;
+    http::RequestParser p(sp);
+    const auto message = fmt::format(
+      "GET /first HTTP/1.1\r\nConnection: close{}\r\n\r\n"
+      "GET /second HTTP/1.1\r\n\r\n",
+      whitespace);
+    const auto req = s_to_v(message.c_str());
+    DOCTEST_CHECK_THROWS_WITH(
+      p.execute(req.data(), req.size()),
+      doctest::Contains("HPE_CLOSED_CONNECTION"));
+    DOCTEST_REQUIRE(sp.received.size() == 1);
+    DOCTEST_CHECK(sp.received.front().url == "/first");
+  }
+}
+
+DOCTEST_TEST_CASE("Response line terminator")
+{
+  for (const auto terminator : {"\r", "\r\r", "\r\r\n"})
+  {
+    http::SimpleResponseProcessor sp;
+    http::ResponseParser p(sp);
+    const auto message =
+      fmt::format("HTTP/1.1 200 OK{}Content-Length: 4\r\n\r\nbody", terminator);
+    const auto res = s_to_v(message.c_str());
+    DOCTEST_CHECK_THROWS_WITH(
+      p.execute(res.data(), res.size()), doctest::Contains("HPE_STRICT"));
+    DOCTEST_CHECK(sp.received.empty());
+  }
+}
+
+DOCTEST_TEST_CASE("Invalid quoted chunk extensions")
+{
+  for (const auto control : {'\x01', '\x0b', '\x0c', '\x1f', '\x7f'})
+  {
+    http::SimpleRequestProcessor sp;
+    http::RequestParser p(sp);
+    const auto message = fmt::format(
+      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "4;ext=\"val{}ue\"\r\nbody\r\n0\r\n\r\n",
+      control);
+    const auto req = s_to_v(message.c_str());
+    DOCTEST_CHECK_THROWS_WITH(
+      p.execute(req.data(), req.size()), doctest::Contains("HPE_STRICT"));
+    DOCTEST_CHECK(sp.received.empty());
+  }
+}
+
 DOCTEST_TEST_CASE("Parsing fuzzing")
 {
   std::vector<uint8_t> r;
@@ -189,6 +298,108 @@ DOCTEST_TEST_CASE("Partial body")
   const auto& m = sp.received.front();
   DOCTEST_CHECK(m.method == HTTP_POST);
   DOCTEST_CHECK(m.body == r0);
+}
+
+DOCTEST_TEST_CASE("Chunked request body")
+{
+  using namespace std::literals;
+  const auto req = s_to_v(
+    "POST /chunked HTTP/1.1\r\n"
+    "transfer-encoding: chunked\r\n"
+    "\r\n"
+    "10\r\n0123456789abcdef\r\n"
+    "4\r\n\0\r\n\xff\r\n"
+    "5\r\nlast!\r\n"
+    "0\r\n\r\n"sv);
+  const auto body = s_to_v("0123456789abcdef\0\r\n\xfflast!"sv);
+
+  for (const auto max_body_size :
+       {body.size() - 1, body.size(), body.size() + 1})
+  {
+    for (const auto fragment_size : {req.size(), size_t(1), size_t(7)})
+    {
+      DOCTEST_CAPTURE(max_body_size);
+      DOCTEST_CAPTURE(fragment_size);
+      ccf::http::ParserConfiguration config;
+      config.max_body_size =
+        ccf::ds::SizeString(fmt::format("{}B", max_body_size));
+      http::SimpleRequestProcessor sp;
+      http::RequestParser p(sp, config);
+
+      const auto parse = [&]() {
+        for (size_t offset = 0; offset < req.size(); offset += fragment_size)
+        {
+          const auto size = std::min(fragment_size, req.size() - offset);
+          p.execute(req.data() + offset, size);
+          if (offset + size < req.size())
+          {
+            DOCTEST_CHECK(sp.received.empty());
+          }
+        }
+      };
+
+      if (max_body_size < body.size())
+      {
+        DOCTEST_CHECK_THROWS_AS(parse(), http::RequestPayloadTooLargeException);
+        DOCTEST_CHECK(sp.received.empty());
+      }
+      else
+      {
+        DOCTEST_REQUIRE_NOTHROW(parse());
+        DOCTEST_REQUIRE(sp.received.size() == 1);
+        const auto& message = sp.received.front();
+        DOCTEST_CHECK(message.method == HTTP_POST);
+        DOCTEST_CHECK(message.url == "/chunked");
+        DOCTEST_CHECK(message.body == body);
+      }
+    }
+  }
+}
+
+DOCTEST_TEST_CASE("Malformed and incomplete chunked requests")
+{
+  std::vector<std::string_view> bodies;
+  bool malformed = false;
+  DOCTEST_SUBCASE("Malformed framing")
+  {
+    malformed = true;
+    bodies = {"g\r\nabc\r\n0\r\n\r\n", "3\r\nabc!\r\n0\r\n\r\n"};
+  }
+  DOCTEST_SUBCASE("Incomplete framing")
+  {
+    bodies = {"4\r\nab", "4\r\nabcd\r\n", "4\r\nabcd\r\n0\r\n"};
+  }
+
+  for (const auto body : bodies)
+  {
+    const auto req = s_to_v(fmt::format(
+      "POST /chunked HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n{}", body));
+    for (const auto fragment_size : {req.size(), size_t(1)})
+    {
+      DOCTEST_CAPTURE(body);
+      DOCTEST_CAPTURE(fragment_size);
+      http::SimpleRequestProcessor sp;
+      http::RequestParser p(sp);
+      const auto parse = [&]() {
+        for (size_t offset = 0; offset < req.size(); offset += fragment_size)
+        {
+          const auto size = std::min(fragment_size, req.size() - offset);
+          p.execute(req.data() + offset, size);
+          DOCTEST_CHECK(sp.received.empty());
+        }
+      };
+
+      if (malformed)
+      {
+        DOCTEST_CHECK_THROWS_AS(parse(), std::runtime_error);
+      }
+      else
+      {
+        DOCTEST_CHECK_NOTHROW(parse());
+      }
+      DOCTEST_CHECK(sp.received.empty());
+    }
+  }
 }
 
 DOCTEST_TEST_CASE("Body too large")
@@ -362,6 +573,124 @@ DOCTEST_TEST_CASE("Body too large")
   }
 }
 
+DOCTEST_TEST_CASE("Request target size limit")
+{
+  ccf::http::ParserConfiguration config;
+  DOCTEST_SUBCASE("Default limit") {}
+  DOCTEST_SUBCASE("Smaller configured limit")
+  {
+    config.max_request_target_size = "32B";
+  }
+  DOCTEST_SUBCASE("Larger configured limit")
+  {
+    config.max_request_target_size = "32KB";
+  }
+  DOCTEST_SUBCASE("Smaller header limit does not lower target default")
+  {
+    config.max_header_size = "32B";
+  }
+  DOCTEST_SUBCASE("Larger header limit does not raise target default")
+  {
+    config.max_header_size = "32KB";
+  }
+
+  const auto limit = config.max_request_target_size
+                       .value_or(ccf::http::default_max_request_target_size)
+                       .count_bytes();
+
+  for (const auto size : {limit - 1, limit, limit + 1})
+  {
+    for (const size_t chunk_size : {size_t{1}, size_t{7}, size + 4})
+    {
+      DOCTEST_CAPTURE(size);
+      DOCTEST_CAPTURE(chunk_size);
+      http::SimpleRequestProcessor sp;
+      http::RequestParser p(sp, config);
+      const auto target = "/?q=" + std::string(size - 4, 'a');
+      const auto prefix = s_to_v(("GET " + target).c_str());
+      size_t offset = 0;
+      while (offset < prefix.size())
+      {
+        const auto length = std::min(chunk_size, prefix.size() - offset);
+        if (size > limit && offset + length > limit + 4)
+        {
+          DOCTEST_CHECK_THROWS_AS(
+            p.execute(prefix.data() + offset, length),
+            http::RequestTargetTooLongException);
+          break;
+        }
+        DOCTEST_CHECK_NOTHROW(p.execute(prefix.data() + offset, length));
+        offset += length;
+      }
+      DOCTEST_CHECK(sp.received.empty());
+      if (size <= limit)
+      {
+        const auto suffix = s_to_v(" HTTP/1.1\r\n\r\n");
+        p.execute(suffix.data(), suffix.size());
+        DOCTEST_REQUIRE(sp.received.size() == 1);
+        DOCTEST_CHECK(sp.received.front().url == target);
+        sp.received.pop();
+
+        // The limit is per request, not per connection.
+        const auto next = http::Request(target, HTTP_GET).build_request();
+        p.execute(next.data(), next.size());
+        DOCTEST_REQUIRE(sp.received.size() == 1);
+        DOCTEST_CHECK(sp.received.front().url == target);
+      }
+    }
+  }
+}
+
+DOCTEST_TEST_CASE("Request target rejected before append")
+{
+  ccf::http::ParserConfiguration config;
+  config.max_request_target_size = "4B";
+  http::SimpleRequestProcessor sp;
+  http::RequestParser p(sp, config);
+  p.new_message();
+  p.append_url("/abc", 4);
+  DOCTEST_CHECK_THROWS_AS(
+    p.append_url("d", 1), http::RequestTargetTooLongException);
+  p.end_message();
+  DOCTEST_REQUIRE(sp.received.size() == 1);
+  DOCTEST_CHECK(sp.received.front().url == "/abc");
+
+  config.max_request_target_size = "0B";
+  http::RequestParser zero_limit(sp, config);
+  DOCTEST_CHECK_THROWS_AS(
+    zero_limit.append_url("/", 1), http::RequestTargetTooLongException);
+}
+
+DOCTEST_TEST_CASE("Request target configuration")
+{
+  const auto omitted =
+    nlohmann::json::object().get<ccf::http::ParserConfiguration>();
+  DOCTEST_CHECK_FALSE(omitted.max_request_target_size.has_value());
+
+  const auto config = nlohmann::json{
+    {"max_request_target_size",
+     "32KB"}}.get<ccf::http::ParserConfiguration>();
+  DOCTEST_REQUIRE(config.max_request_target_size.has_value());
+  DOCTEST_CHECK(config.max_request_target_size->count_bytes() == 32 * 1024);
+  DOCTEST_CHECK_FALSE(config.max_header_size.has_value());
+  const nlohmann::json encoded = config;
+  DOCTEST_CHECK(encoded["max_request_target_size"] == "32KB");
+  DOCTEST_CHECK(encoded.get<ccf::http::ParserConfiguration>() == config);
+
+  const auto permissive_config = ccf::http::permissive_configuration();
+  DOCTEST_REQUIRE(permissive_config.max_request_target_size.has_value());
+  DOCTEST_CHECK(
+    permissive_config.max_request_target_size->count_bytes() ==
+    100 * 1024 * 1024);
+  http::SimpleRequestProcessor sp;
+  http::RequestParser p(sp, permissive_config);
+  const auto target = "/" + std::string(32 * 1024, 'a');
+  const auto request = http::Request(target, HTTP_GET).build_request();
+  p.execute(request.data(), request.size());
+  DOCTEST_REQUIRE(sp.received.size() == 1);
+  DOCTEST_CHECK(sp.received.front().url == target);
+}
+
 DOCTEST_TEST_CASE("Multiple requests")
 {
   http::SimpleRequestProcessor sp;
@@ -466,9 +795,9 @@ DOCTEST_TEST_CASE("URL parsing")
   std::string path_, query_, fragment_;
   std::tie(path_, query_, fragment_) = http::split_url_path(m.url);
   DOCTEST_CHECK(path_ == path);
-  DOCTEST_CHECK(query_.find("balance=42") != std::string::npos);
-  DOCTEST_CHECK(query_.find("id=100") != std::string::npos);
-  DOCTEST_CHECK(query_.find("&") != std::string::npos);
+  DOCTEST_CHECK(query_.contains("balance=42"));
+  DOCTEST_CHECK(query_.contains("id=100"));
+  DOCTEST_CHECK(query_.contains("&"));
 }
 
 DOCTEST_TEST_CASE("Pessimal transport")
@@ -837,8 +1166,7 @@ DOCTEST_TEST_CASE("Query parser")
   for (auto it = parsed.begin(); it != parsed.end(); ++it)
   {
     const auto k = it->first;
-    const auto found = std::find(checked_keys.begin(), checked_keys.end(), k);
-    DOCTEST_REQUIRE(found != checked_keys.end());
+    DOCTEST_REQUIRE(std::ranges::contains(checked_keys, k));
   }
 }
 
@@ -915,11 +1243,198 @@ DOCTEST_TEST_CASE("Parse Accept header")
     DOCTEST_REQUIRE(fields[6] == ccf::http::AcceptHeaderField{"*", "*", 0.8f});
   }
 
+  const auto require_invalid_accept = [](const std::string& header) {
+    DOCTEST_CAPTURE(header);
+    bool threw = false;
+    try
+    {
+      std::ignore = ccf::http::parse_accept_header(header);
+    }
+    catch (const ccf::RpcException& e)
+    {
+      threw = true;
+      DOCTEST_REQUIRE(e.error.status == HTTP_STATUS_BAD_REQUEST);
+      DOCTEST_REQUIRE(e.error.code == ccf::errors::InvalidHeaderValue);
+    }
+    DOCTEST_REQUIRE(threw);
+  };
+
   {
-    DOCTEST_REQUIRE_THROWS(ccf::http::parse_accept_header("not_a_mime_type"));
-    DOCTEST_REQUIRE_THROWS(
-      ccf::http::parse_accept_header("valid/mime;q=notnum"));
-    DOCTEST_REQUIRE_THROWS(ccf::http::parse_accept_header(","));
+    require_invalid_accept("not_a_mime_type");
+    require_invalid_accept("valid/mime;q=notnum");
+    require_invalid_accept(",");
+    require_invalid_accept("foo/bar,");
+    require_invalid_accept("foo/bar,,baz/qux");
+    require_invalid_accept("*/json");
+    require_invalid_accept("a/b/c");
+    require_invalid_accept("appli cation/json");
+    require_invalid_accept("application/js on");
+    require_invalid_accept("foo / bar");
+    require_invalid_accept("foo/bar; q = 0.5");
+    require_invalid_accept("foo/bar;q=0. 5");
+    require_invalid_accept("foo/bar;baz");
+    require_invalid_accept("foo/bar;=baz");
+    require_invalid_accept("image/jpeg;video/mpeg;q=0.8");
+    require_invalid_accept("foo/bar;q=0.5;q=0.2");
+    require_invalid_accept("foo/bar;q=0.5;Q=0.5");
+    require_invalid_accept("text/html\", application/json");
+    require_invalid_accept("te\"xt/html, application/json");
+    require_invalid_accept("foo/bar;p=\"unterminated");
+    require_invalid_accept("foo/bar;p=\"a,b;q=x\\");
+    require_invalid_accept("foo/bar;p=\"a\"b");
+    require_invalid_accept(std::string(
+      "foo/bar;p=\"a\x01"
+      "b\"",
+      15));
+    require_invalid_accept(std::string("foo/bar;p=\"a\\\x01\"", 15));
+  }
+
+  {
+    // Empty and whitespace-only headers produce no fields
+    DOCTEST_REQUIRE(ccf::http::parse_accept_header(" \t ").empty());
+  }
+
+  {
+    // Quality-values must follow RFC 9110's qvalue grammar
+    for (const auto* q :
+         {"",     " ",     "\t",     "nan",        "inf",    "-0.5",
+          "1.5",  "1.001", "1.0000", "1.00000001", "0.3333", "0.33333333",
+          "1e10", "1e-1",  "0x1p-1", "0.5x",       "+1",     "-0",
+          ".5",   "00.5",  "\"0.5\""})
+    {
+      require_invalid_accept(fmt::format("foo/bar;q={}", q));
+    }
+
+    for (const auto* q : {"0", "0.", "0.001", "0.333", "1", "1.", "1.000"})
+    {
+      const auto header = fmt::format("foo/bar;q={}", q);
+      DOCTEST_CAPTURE(header);
+      DOCTEST_REQUIRE_NOTHROW(ccf::http::parse_accept_header(header));
+    }
+  }
+
+  {
+    // Quoted parameter values (including escaped spaces and quotes) are
+    // parsed without swallowing subsequent entries, and non-q parameters are
+    // discarded
+    const auto fields = ccf::http::parse_accept_header(
+      "foo/bar;p=\"a,b/c;q=x\\\",d\";q=0.5, foo/baz");
+    DOCTEST_REQUIRE(fields.size() == 2);
+    DOCTEST_REQUIRE(
+      fields[0] == ccf::http::AcceptHeaderField{"foo", "baz", 1.0f});
+    DOCTEST_REQUIRE(
+      fields[1] == ccf::http::AcceptHeaderField{"foo", "bar", 0.5f});
+
+    // Escaped trailing space in a quoted parameter must not escape the closing
+    // quote
+    const auto escaped_space = ccf::http::parse_accept_header(
+      "text/plain;note=\"a\\ \",application/json");
+    DOCTEST_REQUIRE(escaped_space.size() == 2);
+    DOCTEST_REQUIRE(
+      escaped_space[0] == ccf::http::AcceptHeaderField{"text", "plain", 1.0f});
+    DOCTEST_REQUIRE(
+      escaped_space[1] ==
+      ccf::http::AcceptHeaderField{"application", "json", 1.0f});
+
+    // Escaped backslash before closing quote ends the quoted string cleanly
+    const auto escaped_backslash = ccf::http::parse_accept_header(
+      "text/plain;note=\"a\\\\\",application/json");
+    DOCTEST_REQUIRE(escaped_backslash.size() == 2);
+    DOCTEST_REQUIRE(
+      escaped_backslash[1] ==
+      ccf::http::AcceptHeaderField{"application", "json", 1.0f});
+  }
+
+  {
+    // Quality-values may be followed by whitespace or further parameters, and
+    // types, subtypes, and parameter names are case-insensitive
+    const auto fields = ccf::http::parse_accept_header(
+      "foo/bar;q=0.5\t, \tFOO/BAZ; charset=utf-8; Q=0.25; ext=1, "
+      "foo/*;\tq=0.125\t;;ext=1;");
+    DOCTEST_REQUIRE(fields.size() == 3);
+    DOCTEST_REQUIRE(
+      fields[0] == ccf::http::AcceptHeaderField{"foo", "bar", 0.5f});
+    DOCTEST_REQUIRE(
+      fields[1] == ccf::http::AcceptHeaderField{"foo", "baz", 0.25f});
+    DOCTEST_REQUIRE(
+      fields[2] == ccf::http::AcceptHeaderField{"foo", "*", 0.125f});
+  }
+
+  {
+    // Mix of wildcard and specific types, which previously led to an
+    // out-of-bounds access while sorting
+    const auto fields = ccf::http::parse_accept_header(
+      "b/c,*/*,b/a,c/*,a/*,b/c,*/*,b/a,c/*,a/a,a/*,a/c,b/c,*/*,b/a,*/*,c/*,"
+      "b/*,b/c,a/c,b/b");
+    DOCTEST_REQUIRE(fields.size() == 21);
+    DOCTEST_REQUIRE(std::ranges::is_sorted(
+      fields, [](const auto& a, const auto& b) { return b < a; }));
+    DOCTEST_REQUIRE(
+      fields.front() == ccf::http::AcceptHeaderField{"b", "c", 1.0f});
+    DOCTEST_REQUIRE(
+      fields.back() == ccf::http::AcceptHeaderField{"*", "*", 1.0f});
+  }
+}
+
+DOCTEST_TEST_CASE("Accept header ordering")
+{
+  // operator< is used as a sort comparator, so must be a strict weak ordering
+  // even for directly-constructed fields with NaN or infinite q_factor.
+  // "!" is a valid token which sorts before the wildcard
+  std::vector<ccf::http::AcceptHeaderField> fields;
+  for (const auto q :
+       {std::numeric_limits<float>::quiet_NaN(),
+        -std::numeric_limits<float>::infinity(),
+        -0.0f,
+        0.0f,
+        0.5f,
+        0.50000006f,
+        0.50000012f,
+        1.0f,
+        std::numeric_limits<float>::infinity()})
+  {
+    for (const auto* type : {"!", "*", "application", "text"})
+    {
+      for (const auto* subtype : {"!", "*", "html", "json"})
+      {
+        fields.push_back({type, subtype, q});
+      }
+    }
+  }
+
+  // Wildcards are ordered before specific types, whatever their spelling
+  DOCTEST_REQUIRE(
+    ccf::http::AcceptHeaderField{"*", "*", 1.0f} <
+    ccf::http::AcceptHeaderField{"!", "*", 1.0f});
+  DOCTEST_REQUIRE(
+    ccf::http::AcceptHeaderField{"!", "*", 1.0f} <
+    ccf::http::AcceptHeaderField{"!", "!", 1.0f});
+
+  const auto equivalent = [](const auto& a, const auto& b) {
+    return !(a < b) && !(b < a);
+  };
+
+  for (const auto& a : fields)
+  {
+    DOCTEST_REQUIRE_FALSE(a < a);
+
+    for (const auto& b : fields)
+    {
+      DOCTEST_REQUIRE_FALSE((a < b && b < a));
+
+      for (const auto& c : fields)
+      {
+        if (a < b && b < c)
+        {
+          DOCTEST_REQUIRE(a < c);
+        }
+
+        if (equivalent(a, b) && equivalent(b, c))
+        {
+          DOCTEST_REQUIRE(equivalent(a, c));
+        }
+      }
+    }
   }
 }
 
@@ -930,12 +1445,13 @@ DOCTEST_TEST_CASE("Accept header MIME matching")
   const auto c = ccf::http::AcceptHeaderField{"*", "*", 1.0f};
 
   DOCTEST_REQUIRE(a.matches("foo/bar"));
+  DOCTEST_REQUIRE(a.matches("FOO/BAR"));
   DOCTEST_REQUIRE_FALSE(a.matches("foo/baz"));
   DOCTEST_REQUIRE_FALSE(a.matches("fob/bar"));
   DOCTEST_REQUIRE_FALSE(a.matches("fob/baz"));
 
   DOCTEST_REQUIRE(b.matches("foo/bar"));
-  DOCTEST_REQUIRE(b.matches("foo/baz"));
+  DOCTEST_REQUIRE(b.matches("FOO/baz"));
   DOCTEST_REQUIRE_FALSE(b.matches("fob/bar"));
   DOCTEST_REQUIRE_FALSE(b.matches("fob/baz"));
 
@@ -943,6 +1459,9 @@ DOCTEST_TEST_CASE("Accept header MIME matching")
   DOCTEST_REQUIRE(c.matches("foo/baz"));
   DOCTEST_REQUIRE(c.matches("fob/bar"));
   DOCTEST_REQUIRE(c.matches("fob/baz"));
+  DOCTEST_REQUIRE_FALSE(c.matches("not_a_mime_type"));
+  DOCTEST_REQUIRE_FALSE(c.matches("/bar"));
+  DOCTEST_REQUIRE_FALSE(c.matches("foo/"));
 }
 
 DOCTEST_TEST_CASE("Query parser getters")

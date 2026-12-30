@@ -2,9 +2,9 @@
 // Licensed under the Apache 2.0 License.
 #pragma once
 
+#include "ccf/cose_signatures_config.h"
 #include "ccf/crypto/pem.h"
 #include "ccf/ds/quote_info.h"
-#include "ccf/node/cose_signatures_config.h"
 #include "ccf/node/quote.h"
 #include "ccf/node_startup_state.h"
 #include "ccf/node_subsystem_interface.h"
@@ -12,6 +12,7 @@
 #include "ccf/tx.h"
 #include "node/recovery_decision_protocol.h"
 #include "node/session_metrics.h"
+#include "node/snapshot_verification_info.h"
 
 namespace ccf
 {
@@ -47,9 +48,10 @@ namespace ccf
 
     virtual ccf::kv::Version get_last_recovered_signed_idx() = 0;
     virtual ccf::kv::Version get_startup_snapshot_seqno() = 0;
+    virtual std::optional<SnapshotVerificationInfo>
+    get_recovery_snapshot_verification_info() = 0;
 
     virtual SessionMetrics get_session_metrics() = 0;
-    virtual size_t get_jwt_attempts() = 0;
 
     virtual QuoteVerificationResult verify_quote(
       ccf::kv::ReadOnlyTx& tx,

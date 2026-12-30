@@ -160,6 +160,9 @@
           "snp": {
             "$ref": "#/components/schemas/SnpJoinPolicy"
           },
+          "tdx": {
+            "$ref": "#/components/schemas/TdxJoinPolicy"
+          },
           "virtual": {
             "$ref": "#/components/schemas/VirtualJoinPolicy"
           }
@@ -512,6 +515,9 @@
           "creationTransactionId": {
             "$ref": "#/components/schemas/TransactionId"
           },
+          "pqCertificate": {
+            "$ref": "#/components/schemas/string"
+          },
           "previousServiceCreationTransactionId": {
             "$ref": "#/components/schemas/TransactionId"
           },
@@ -599,6 +605,43 @@
           },
           "tee": {
             "$ref": "#/components/schemas/uint32"
+          }
+        },
+        "type": "object"
+      },
+      "TdxJoinPolicy": {
+        "properties": {
+          "configId": {
+            "$ref": "#/components/schemas/string_to_string"
+          },
+          "measurements": {
+            "$ref": "#/components/schemas/string_array"
+          },
+          "runtimeMeasurements": {
+            "$ref": "#/components/schemas/string_array"
+          },
+          "tcbPolicies": {
+            "$ref": "#/components/schemas/string_to_TdxTcbPolicy"
+          }
+        },
+        "required": [
+          "measurements",
+          "configId",
+          "tcbPolicies",
+          "runtimeMeasurements"
+        ],
+        "type": "object"
+      },
+      "TdxTcbPolicy": {
+        "properties": {
+          "accepted_tcb_statuses": {
+            "$ref": "#/components/schemas/string_array"
+          },
+          "minimum_tcb_evaluation_data_number": {
+            "$ref": "#/components/schemas/uint32"
+          },
+          "tcb_channel": {
+            "$ref": "#/components/schemas/string"
           }
         },
         "type": "object"
@@ -741,6 +784,12 @@
         },
         "type": "object"
       },
+      "string_to_TdxTcbPolicy": {
+        "additionalProperties": {
+          "$ref": "#/components/schemas/TdxTcbPolicy"
+        },
+        "type": "object"
+      },
       "string_to_UVMEndorsementsData": {
         "additionalProperties": {
           "$ref": "#/components/schemas/UVMEndorsementsData"
@@ -788,7 +837,7 @@
   "info": {
     "description": "The governance API implemented by this CCF build. This document describes the moving 'latest' API and does not guarantee that older document versions remain available.",
     "title": "CCF Governance",
-    "version": "5.0.0"
+    "version": "5.0.1"
   },
   "openapi": "3.0.0",
   "paths": {

@@ -30,10 +30,9 @@ namespace ccf
     QuoteFormat format = QuoteFormat::oe_sgx_v1;
     /// Enclave quote
     std::vector<uint8_t> quote;
-    /// Quote endorsements. Empty on Intel TDX, where the endorsing collateral
-    /// is not carried with the quote: it is per-platform-model rather than
-    /// per-node, so each verifying node resolves it from its own locally
-    /// supplied bundle.
+    /// Quote endorsements. On Intel TDX, a JSON document with the Intel
+    /// collateral that the node took from its own bundle, and the channel that
+    /// it came from.
     std::vector<uint8_t> endorsements;
     /// UVM endorsements (SNP-only)
     std::optional<std::vector<uint8_t>> uvm_endorsements;

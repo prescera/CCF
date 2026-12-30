@@ -107,7 +107,7 @@ Now the issuer can be created with auto-refresh enabled:
 
 .. note::
 
-    The key refresh interval is set via the ``jwt.key_refresh_interval`` configuration entry, where the default is 30 min (1800 seconds). The maximum response body size accepted when fetching OpenID metadata and JWKS is set via ``jwt.key_refresh_max_response_size``, where the default is 1 MB.
+    The key refresh interval is set via the ``jwt.key_refresh_interval`` configuration entry, where the default is 30 min (1800 seconds). Failed refreshes are retried after the lesser of 5 seconds and the configured interval, with exponential backoff capped at the configured interval. The maximum response body size accepted when fetching OpenID metadata and JWKS is set via ``jwt.key_refresh_max_response_size``, where the default is 1 MB.
 
 Removing a token issuer
 -----------------------
@@ -133,6 +133,10 @@ Validating tokens
 Validating a token means checking its format, signature, and IdP- and app-specific claims. See :ccf_repo:`tests/js-authentication/src/endpoints.js` for an example on how to do this in TypeScript.
 
 Token signing keys are stored in the ``public:ccf.gov.jwt.public_signing_keys_metadata_v2`` kv map. The key is the key ID, matching the ``kid`` field in the token header, and the value is a list of metadata objects containing the public key, issuer, and optional constraint.
+
+Parsed signing keys are cached per thread, shared across JWT authentication policies on that thread, with at most 10 keys per thread.
+Signature verification does not take a shared cache lock.
+The cache is keyed by the public key DER read from the transaction, so key rotation and removal still take effect even if an old key remains cached.
 
 Extracting JWT metrics
 ----------------------

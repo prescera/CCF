@@ -1,0 +1,1 @@
+A TDX node can join only if governance has registered the measurements of its firmware, of what the host gave the guest at boot, and of its kernel and command line (MRTD, RTMR0, RTMR1 and RTMR2) with `add_tdx_runtime_measurements`. In an existing TDX network, register them before you upgrade.

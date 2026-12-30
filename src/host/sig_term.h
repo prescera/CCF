@@ -6,22 +6,26 @@
 
 #include <chrono>
 #include <cstring>
+#include <functional>
 
 namespace asynchost
 {
   class ShutdownSignalImpl
   {
   private:
-    ringbuffer::WriterPtr to_enclave;
     bool ignore_first_signal = false;
     size_t signal_count = 0;
+    std::function<void()> request_node_shutdown;
+    std::function<void()> notify_node_stopping;
 
   public:
     ShutdownSignalImpl(
-      ringbuffer::AbstractWriterFactory& writer_factory,
-      bool ignore_first_sigterm_) :
-      to_enclave(writer_factory.create_writer_to_inside()),
-      ignore_first_signal(ignore_first_sigterm_)
+      bool ignore_first_sigterm_,
+      std::function<void()> request_node_shutdown_,
+      std::function<void()> notify_node_stopping_) :
+      ignore_first_signal(ignore_first_sigterm_),
+      request_node_shutdown(std::move(request_node_shutdown_)),
+      notify_node_stopping(std::move(notify_node_stopping_))
     {}
 
     void on_signal(int signal)
@@ -32,17 +36,17 @@ namespace asynchost
         LOG_INFO_FMT(
           "SIG{}: Notifying enclave, but not shutting down.",
           sigabbrev_np(signal));
-        RINGBUFFER_WRITE_MESSAGE(AdminMessage::stop_notice, to_enclave);
+        notify_node_stopping();
       }
       else
       {
         LOG_INFO_FMT(
           "SIG{}: Shutting down enclave gracefully...", sigabbrev_np(signal));
-        RINGBUFFER_WRITE_MESSAGE(AdminMessage::stop, to_enclave);
+        request_node_shutdown();
       }
     }
   };
 
-  using Sigterm = proxy_ptr<Signal<SIGTERM, ShutdownSignalImpl>>;
-  using Sighup = proxy_ptr<Signal<SIGHUP, ShutdownSignalImpl>>;
+  using Sigterm = ccf::uv::proxy_ptr<Signal<SIGTERM, ShutdownSignalImpl>>;
+  using Sighup = ccf::uv::proxy_ptr<Signal<SIGHUP, ShutdownSignalImpl>>;
 }

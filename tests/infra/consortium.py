@@ -818,6 +818,67 @@ class Consortium:
         proposal = self.get_any_active_member().propose(remote_node, proposal_body)
         return self.vote_using_majority(remote_node, proposal, careful_vote)
 
+    def add_tdx_measurement(self, remote_node, measurement):
+        proposal_body, careful_vote = self.make_proposal(
+            "add_tdx_measurement", measurement=measurement
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def remove_tdx_measurement(self, remote_node, measurement):
+        proposal_body, careful_vote = self.make_proposal(
+            "remove_tdx_measurement", measurement=measurement
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def add_tdx_runtime_measurements(
+        self, remote_node, measurement, rtmr0, rtmr1, rtmr2
+    ):
+        proposal_body, careful_vote = self.make_proposal(
+            "add_tdx_runtime_measurements",
+            measurement=measurement,
+            rtmr0=rtmr0,
+            rtmr1=rtmr1,
+            rtmr2=rtmr2,
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def add_tdx_config_id(self, remote_node, config_id, initdata):
+        proposal_body, careful_vote = self.make_proposal(
+            "add_tdx_config_id", config_id=config_id, initdata=initdata
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def remove_tdx_runtime_measurements(
+        self, remote_node, measurement, rtmr0, rtmr1, rtmr2
+    ):
+        proposal_body, careful_vote = self.make_proposal(
+            "remove_tdx_runtime_measurements",
+            measurement=measurement,
+            rtmr0=rtmr0,
+            rtmr1=rtmr1,
+            rtmr2=rtmr2,
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def set_tdx_tcb_policy(self, remote_node, fmspc, policy):
+        proposal_body, careful_vote = self.make_proposal(
+            "set_tdx_tcb_policy", fmspc=fmspc, policy=policy
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def remove_tdx_tcb_policy(self, remote_node, fmspc):
+        proposal_body, careful_vote = self.make_proposal(
+            "remove_tdx_tcb_policy", fmspc=fmspc
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
     def add_snp_uvm_endorsement(self, remote_node, did, feed, svn):
         proposal_body, careful_vote = self.make_proposal(
             "add_snp_uvm_endorsement", did=did, feed=feed, svn=svn
@@ -995,6 +1056,17 @@ class Consortium:
     ):
         proposal_body, careful_vote = self.make_proposal(
             "set_service_certificate_validity",
+            valid_from=valid_from,
+            validity_period_days=validity_period_days,
+        )
+        proposal = self.get_any_active_member().propose(remote_node, proposal_body)
+        return self.vote_using_majority(remote_node, proposal, careful_vote)
+
+    def set_pq_service_certificate_validity(
+        self, remote_node, valid_from, validity_period_days
+    ):
+        proposal_body, careful_vote = self.make_proposal(
+            "set_pq_service_certificate_validity",
             valid_from=valid_from,
             validity_period_days=validity_period_days,
         )

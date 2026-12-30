@@ -1,8 +1,8 @@
 [package]
 name = "tee-attestation-verification-lib"
-version = "1.0.4"
+version = "2.0.2"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.85"
 repository = "https://github.com/microsoft/TEE-Attestation-Verification"
 keywords = ["confidentiality", "sev-snp", "tpm"]
 description = "WASM-compatible library for SEV-SNP verification and related types"
@@ -10,7 +10,7 @@ authors = ["Cameron Baird", "Chris Jensen"]
 license = "MIT"
 
 [package.metadata.docs.rs]
-features = ["crypto_openssl", "crypto_webcrypto", "kds"]
+features = ["crypto_openssl", "crypto_webcrypto"]
 targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [lib]
@@ -19,47 +19,24 @@ path = "src/lib.rs"
 [features]
 default = ["crypto/default"]
 crypto_openssl = ["crypto/crypto_openssl"]
-crypto_pure_rust = ["crypto/crypto_pure_rust"]
 crypto_webcrypto = ["crypto/crypto_webcrypto"]
-kds = [
-    "dep:console_error_panic_hook",
-    "dep:curl",
-    "dep:js-sys",
-    "dep:tokio",
-    "dep:wasm-bindgen",
-    "dep:wasm-bindgen-futures",
-    "dep:wasm-logger",
-]
-
-
-[[bin]]
-name = "verify-attestation"
-path = "src/bin/verify_cli.rs"
-required-features = ["kds"]
+crypto_windows = ["crypto/crypto_windows"]
 
 [dev-dependencies]
-wasm-bindgen-test = "0.3"
-env_logger = "0.11"
+wasm-bindgen-test = ">=0.3, <0.4"
+env_logger = ">=0.11, <0.12"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = ">=1, <2", features = ["rt-multi-thread", "macros"] }
+
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+console_error_panic_hook = { version = ">=0.1, <0.2" }
+log = { version = ">=0.4, <0.5" }
+wasm-logger = { version = ">=0.2, <0.3" }
 
 [dependencies]
-crypto = { package = "tee-attestation-verification-crypto", version = "1.0.4", path = "../crypto", default-features = false }
-zerocopy = {version = "0.8.31", features = ["derive"]}
+crypto = { package = "tee-attestation-verification-crypto", version = "2.0.2", path = "../crypto", default-features = false }
+zerocopy = { version = ">=0.8, <0.9", features = ["derive"] }
 
-# KDS (online certificate fetching) dependencies
-log = { version = "0.4" }
-
-# Native deps
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true}
-curl = { version = "0.4", optional = true }
-
-# WASM deps
-[target.'cfg(target_family = "wasm")'.dependencies]
-console_error_panic_hook = { version = "0.1", optional = true }
-js-sys = { version = "0.3", optional = true }
-wasm-bindgen = { version = "0.2", optional = true }
-wasm-bindgen-futures = { version = "0.4", optional = true }
-wasm-logger = { version = "0.2", optional = true }
+[lints]
+workspace = true

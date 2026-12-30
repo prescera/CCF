@@ -3,14 +3,28 @@
 
 #include "ccf/crypto/pem.h"
 #include "ccf/crypto/verifier.h"
+#include "ccf/node/node_configuration_interface.h"
 #include "crypto/openssl/hash.h"
+#include "crypto/openssl/mldsa_support.h"
 #include "ds/internal_logger.h"
 #include "frontend_test_infra.h"
-#include "kv/test/null_encryptor.h"
+#include "kv/null_encryptor.h"
 #include "nlohmann/json.hpp"
+#include "node/http_node_client.h"
+#include "node/internal_tables_access.h"
+#include "node/rpc/network_identity_subsystem.h"
 #include "node/rpc/node_frontend.h"
+#include "node/rpc/self_cert_auth.h"
+#include "node/startup_inputs.h"
 #include "node_stub.h"
-#include "service/internal_tables_access.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <latch>
+#include <limits>
+#include <thread>
+#include <vector>
 
 using namespace ccf;
 using namespace nlohmann;
@@ -22,10 +36,11 @@ auto node_id = 0;
 TResponse frontend_process(
   NodeRpcFrontend& frontend,
   const json& json_params,
-  const std::string& method,
-  const ccf::crypto::Pem& caller)
+  const std::string& path,
+  const ccf::crypto::Pem& caller,
+  llhttp_method method = HTTP_POST)
 {
-  ::http::Request r(method);
+  ::http::Request r(path, method);
   const auto body = json_params.is_null() ? std::string() : json_params.dump();
   r.set_body(body);
   auto serialise_request = r.build_request();
@@ -47,6 +62,38 @@ TResponse frontend_process(
   return processor.received.front();
 }
 
+class TestNodeRpcFrontend : public NodeRpcFrontend
+{
+public:
+  using NodeRpcFrontend::NodeRpcFrontend;
+
+  std::shared_ptr<ccf::RpcContextImpl> last_request;
+
+  void process(std::shared_ptr<ccf::RpcContextImpl> ctx) override
+  {
+    NodeRpcFrontend::process(ctx);
+    last_request = std::move(ctx);
+  }
+
+  ccf::endpoints::EndpointRegistry& get_node_endpoints()
+  {
+    return node_endpoints;
+  }
+};
+
+class StubNodeConfiguration : public NodeConfigurationInterface
+{
+public:
+  CCFConfig config = {};
+  nlohmann::json node_data = nullptr;
+  NodeConfigurationState state = {config, node_data, {}, true};
+
+  const NodeConfigurationState& get() override
+  {
+    return state;
+  }
+};
+
 void require_ledger_secrets_equal(
   const LedgerSecretsMap& first, const LedgerSecretsMap& second)
 {
@@ -56,6 +103,575 @@ void require_ledger_secrets_equal(
     first.end(),
     second.begin(),
     [](const auto& a, const auto& b) { return (*a.second == *b.second); }));
+}
+
+TEST_CASE("Node configuration retains operator file paths")
+{
+  const json input = {
+    {"network", CCFConfig{}.network},
+    {"node_data_json_file", "not-loaded/node.json"},
+    {"service_data_json_file", "not-loaded/service.json"},
+    {"tick_interval", "25ms"},
+    {"memory", {{"max_msg_size", "128MB"}}},
+    {"snapshots", {{"tx_count", 42}}},
+    {"command",
+     {{"type", "Start"},
+      {"service_certificate_file", "not-loaded/service.pem"},
+      {"start",
+       {{"members",
+         {{{"certificate_file", "not-loaded/member.pem"},
+           {"encryption_public_key_file", "not-loaded/member_enc.pem"},
+           {"data_json_file", "not-loaded/member.json"},
+           {"recovery_role", MemberRecoveryRole::Owner}}}},
+        {"constitution_files", {"not-loaded/first.js", "not-loaded/second.js"}},
+        {"initial_service_certificate_validity_days", 7},
+        {"service_subject_name", "CN=Configured Service"},
+        {"service_mldsa_parameter_set", "ML-DSA-87"}}},
+      {"join",
+       {{"target_rpc_address", "localhost:1234"},
+        {"retry_timeout", "2s"},
+        {"follow_redirect", false},
+        {"fetch_recent_snapshot", false},
+        {"fetch_snapshot_max_attempts", 5},
+        {"fetch_snapshot_retry_interval", "3s"},
+        {"fetch_snapshot_max_size", "20MB"},
+        {"host_data_transparent_statement_path", "not-loaded/statement.cose"}}},
+      {"recover",
+       {{"previous_service_identity_file", "not-loaded/previous.pem"},
+        {"initial_service_certificate_validity_days", 13},
+        {"service_mldsa_parameter_set", "ML-DSA-44"}}}}}};
+
+  auto config = input.get<CCFConfig>();
+  CHECK(config.command.type == StartType::Start);
+  CHECK(
+    config.command.start.members.front().certificate_file ==
+    "not-loaded/member.pem");
+  CHECK(
+    config.command.start.members.front().recovery_role ==
+    MemberRecoveryRole::Owner);
+  CHECK(config.command.start.initial_service_certificate_validity_days == 7);
+  CHECK(config.command.start.service_subject_name == "CN=Configured Service");
+  CHECK(
+    config.command.start.service_mldsa_parameter_set ==
+    ccf::crypto::MLDSAParameterSet::ML_DSA_87);
+  CHECK(config.snapshots.tx_count == 42);
+  CHECK(config.memory.max_msg_size.count_bytes() == 128 * 1024 * 1024);
+  CHECK(config.tick_interval.count_ms() == 25);
+
+  const json runtime_node_data = {{"name", "runtime node data"}};
+  const NodeConfigurationState state{config, runtime_node_data, {}, false};
+  CHECK(state.node_data == runtime_node_data);
+  CHECK(state.node_config.node_data_json_file == "not-loaded/node.json");
+  CHECK(state.node_config.service_data_json_file == "not-loaded/service.json");
+
+  for (const auto type :
+       {StartType::Start, StartType::Join, StartType::Recover})
+  {
+    config.command.type = type;
+    const auto encoded = json(config);
+    const auto decoded = encoded.get<CCFConfig>();
+    CHECK(decoded.command.type == type);
+    CHECK(decoded.command.start == config.command.start);
+    CHECK(decoded.command.join == config.command.join);
+    CHECK(decoded.command.recover == config.command.recover);
+    CHECK(json(decoded) == encoded);
+    CHECK_FALSE(encoded.contains("startup_host_time"));
+    CHECK_FALSE(encoded.contains("start"));
+    CHECK_FALSE(encoded.contains("node_data"));
+  }
+
+  CHECK(config.command.join.target_rpc_address == "localhost:1234");
+  CHECK(config.command.join.retry_timeout.count_ms() == 2000);
+  CHECK_FALSE(config.command.join.follow_redirect);
+  CHECK_FALSE(config.command.join.fetch_recent_snapshot);
+  CHECK(config.command.join.fetch_snapshot_max_attempts == 5);
+  CHECK(config.command.join.fetch_snapshot_retry_interval.count_ms() == 3000);
+  CHECK(
+    config.command.join.fetch_snapshot_max_size.count_bytes() ==
+    20 * 1024 * 1024);
+  CHECK(
+    config.command.join.host_data_transparent_statement_path ==
+    "not-loaded/statement.cose");
+  CHECK(
+    config.command.recover.previous_service_identity_file ==
+    "not-loaded/previous.pem");
+  CHECK(config.command.recover.initial_service_certificate_validity_days == 13);
+  CHECK(
+    config.command.recover.service_mldsa_parameter_set ==
+    ccf::crypto::MLDSAParameterSet::ML_DSA_44);
+
+  const auto defaults = json{
+    {"network", CCFConfig{}.network},
+    {"command",
+     {{"type", "Join"}}}}.get<CCFConfig>();
+  CHECK(defaults.command.join.retry_timeout.count_ms() == 1000);
+  CHECK(defaults.command.join.follow_redirect);
+  CHECK(defaults.command.join.fetch_recent_snapshot);
+  CHECK(
+    defaults.command.recover.initial_service_certificate_validity_days == 1);
+  CHECK(
+    defaults.command.start.service_mldsa_parameter_set ==
+    ccf::crypto::MLDSAParameterSet::ML_DSA_65);
+  CHECK(
+    defaults.command.recover.service_mldsa_parameter_set ==
+    ccf::crypto::MLDSAParameterSet::ML_DSA_65);
+}
+
+TEST_CASE("Node configuration resolves ringbuffer-era limit aliases")
+{
+  const json base = {
+    {"network", CCFConfig{}.network}, {"command", {{"type", "Join"}}}};
+  const auto check_limits = [&](
+                              const json& settings,
+                              size_t read_size,
+                              size_t pending_bytes,
+                              size_t frame_size) {
+    auto input = base;
+    input.update(settings);
+    const auto config = input.get<CCFConfig>();
+    const auto check = [&](const CCFConfig& parsed) {
+      CHECK(parsed.get_max_ledger_read_size() == read_size);
+      CHECK(parsed.get_max_pending_append_bytes() == pending_bytes);
+      CHECK(parsed.get_node_to_node_max_message_size() == frame_size);
+    };
+    check(config);
+    const auto encoded = json(config);
+    const auto decoded = encoded.get<CCFConfig>();
+    check(decoded);
+    CHECK(json(decoded) == encoded);
+    CHECK(decoded.ledger == config.ledger);
+    CHECK(decoded.node_to_node == config.node_to_node);
+  };
+
+  constexpr size_t mb = 1024 * 1024;
+  check_limits(json::object(), 64 * mb, 16 * mb, 64 * mb);
+  check_limits(
+    {{"memory",
+      {{"circuit_size", "3MB"},
+       {"max_msg_size", "128MB"},
+       {"max_fragment_size", "256KB"}}}},
+    128 * mb,
+    3 * mb,
+    128 * mb);
+  check_limits(
+    {{"ledger", {{"max_read_size", "96MB"}, {"max_pending_append_bytes", "0"}}},
+     {"node_to_node", {{"max_message_size", "48MB"}}}},
+    96 * mb,
+    0,
+    48 * mb);
+  check_limits(
+    {{"memory", {{"circuit_size", "3MB"}, {"max_msg_size", "128MB"}}},
+     {"ledger",
+      {{"max_read_size", "64MB"}, {"max_pending_append_bytes", "16MB"}}},
+     {"node_to_node", {{"max_message_size", "64MB"}}}},
+    64 * mb,
+    16 * mb,
+    64 * mb);
+  check_limits(
+    {{"memory", {{"max_msg_size", "128MB"}}},
+     {"ledger", {{"max_read_size", "32MB"}}}},
+    32 * mb,
+    16 * mb,
+    128 * mb);
+  check_limits(
+    {{"memory", {{"max_msg_size", "128MB"}}},
+     {"node_to_node", {{"max_message_size", "32MB"}}}},
+    128 * mb,
+    16 * mb,
+    32 * mb);
+}
+
+TEST_CASE("Genesis request retains resolved data on the wire")
+{
+  CreateNetworkNodeToNode::GenesisInfo genesis;
+  genesis.members.emplace_back(member_cert);
+  genesis.constitution = "export function validate() { return true; }";
+  genesis.service_configuration.recovery_threshold = 1;
+
+  const json encoded = genesis;
+  CHECK(encoded.size() == 3);
+  CHECK(encoded["members"] == json(genesis.members));
+  CHECK(encoded["constitution"] == genesis.constitution);
+  CHECK(
+    encoded["service_configuration"] == json(genesis.service_configuration));
+  CHECK(encoded.get<CreateNetworkNodeToNode::GenesisInfo>() == genesis);
+}
+
+namespace
+{
+  struct ScopedTempDir
+  {
+    std::filesystem::path path;
+
+    ScopedTempDir()
+    {
+      auto pattern =
+        (std::filesystem::temp_directory_path() / "ccf_startup_inputs_XXXXXX")
+          .string();
+      REQUIRE(mkdtemp(pattern.data()) != nullptr);
+      path = pattern;
+    }
+
+    ~ScopedTempDir()
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+
+  std::string write_test_file(
+    const ScopedTempDir& dir,
+    const std::string& name,
+    const std::string& contents)
+  {
+    const auto path = (dir.path / name).string();
+    std::ofstream f(path, std::ios::binary);
+    f << contents;
+    f.close();
+    REQUIRE(f.good());
+    return path;
+  }
+
+  std::shared_ptr<::http::HttpRpcContext> file_range_response(
+    const std::string& path,
+    llhttp_method verb,
+    const ccf::http::HeaderMap& headers)
+  {
+    ::http::Request request("/node/file", verb);
+    for (const auto& [name, value] : headers)
+    {
+      request.set_header(name, value);
+    }
+    const auto session = std::make_shared<ccf::SessionContext>(
+      ccf::InvalidSessionId, std::vector<uint8_t>{});
+    auto rpc_ctx = ccf::make_rpc_context(session, request.build_request());
+    ccf::endpoints::CommandEndpointContext ctx(rpc_ctx);
+    std::ifstream f(path, std::ios::binary);
+    REQUIRE(f.is_open());
+    rpc_ctx->set_response_header("x-file", "test-file");
+    ccf::node::fill_range_response_from_file(ctx, f);
+    return rpc_ctx;
+  }
+
+  // This file is built with DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS,
+  // which compiles out the CHECK_THROWS assertions, so catch explicitly.
+  template <typename F>
+  std::string logic_error_message(const F& f)
+  {
+    try
+    {
+      f();
+    }
+    catch (const std::logic_error& e)
+    {
+      return e.what();
+    }
+    return "";
+  }
+}
+
+TEST_CASE("Startup inputs are read from files")
+{
+  const ScopedTempDir dir;
+  const auto encryption_key =
+    ccf::crypto::make_rsa_key_pair()->public_key_pem();
+
+  CCFConfig::Command::Start start;
+  start.members.push_back(
+    {write_test_file(dir, "member0_cert.pem", member_cert.str()),
+     write_test_file(dir, "member0_enc_pubk.pem", encryption_key.str()),
+     write_test_file(dir, "member0_data.json", R"({"is_operator": true})"),
+     MemberRecoveryRole::Owner});
+  start.members.push_back(
+    {write_test_file(dir, "member1_cert.pem", member_cert.str())});
+  start.constitution_files = {
+    write_test_file(dir, "first.js", "first"),
+    write_test_file(dir, "second.js", "second")};
+  start.service_configuration.recovery_threshold = 1;
+
+  const auto genesis = resolve_genesis_info(start);
+  REQUIRE(genesis.members.size() == 2);
+  CHECK(genesis.members[0].cert == member_cert);
+  CHECK(genesis.members[0].encryption_pub_key == encryption_key);
+  CHECK(genesis.members[0].member_data == json{{"is_operator", true}});
+  CHECK(genesis.members[0].recovery_role == MemberRecoveryRole::Owner);
+  CHECK(genesis.members[1].cert == member_cert);
+  CHECK_FALSE(genesis.members[1].encryption_pub_key.has_value());
+  CHECK(genesis.members[1].member_data.is_null());
+  CHECK_FALSE(genesis.members[1].recovery_role.has_value());
+  CHECK(genesis.constitution == "first\nsecond");
+  CHECK(genesis.service_configuration == start.service_configuration);
+
+  {
+    INFO("Empty member data is rejected, empty node or service data is null");
+    const auto empty_file = write_test_file(dir, "empty.json", "");
+    CHECK(read_startup_json(empty_file, "service data", true).is_null());
+    auto empty_member_data = start;
+    empty_member_data.members[0].data_json_file = empty_file;
+    CHECK(
+      logic_error_message([&]() { resolve_genesis_info(empty_member_data); })
+        .starts_with(
+          fmt::format("Could not parse member data from {}:", empty_file)));
+  }
+
+  {
+    INFO("Malformed JSON names the input");
+    const auto malformed_file = write_test_file(dir, "malformed.json", "{");
+    CHECK(logic_error_message(
+            [&]() { read_startup_json(malformed_file, "node data", true); })
+            .starts_with(fmt::format(
+              "Could not parse node data from {}:", malformed_file)));
+  }
+
+  {
+    INFO("Missing or unreadable files name the input");
+    const auto missing_file = (dir.path / "missing.pem").string();
+    CHECK(
+      logic_error_message(
+        [&]() { read_startup_file(missing_file, "service certificate"); }) ==
+      fmt::format("Could not read service certificate from {}", missing_file));
+    CHECK(
+      logic_error_message(
+        [&]() { read_startup_file(dir.path.string(), "constitution"); }) ==
+      fmt::format("Could not read constitution from {}", dir.path.string()));
+    auto missing_constitution = start;
+    missing_constitution.constitution_files.push_back(missing_file);
+    CHECK(
+      logic_error_message([&]() {
+        resolve_genesis_info(missing_constitution);
+      }) == fmt::format("Could not read constitution from {}", missing_file));
+  }
+}
+
+TEST_CASE("Startup inputs are resolved by start type")
+{
+  const ScopedTempDir dir;
+  const auto missing_file = (dir.path / "missing").string();
+  const auto bytes = [](const std::string& s) {
+    return std::vector<uint8_t>(s.begin(), s.end());
+  };
+  const auto resolve = [](const CCFConfig& config, StartType type) {
+    StartupInputs inputs;
+    const auto error = logic_error_message(
+      [&]() { inputs = resolve_startup_inputs(config, type); });
+    CHECK(error == "");
+    return inputs;
+  };
+
+  CCFConfig config;
+  config.node_data_json_file =
+    write_test_file(dir, "node_data.json", R"({"node": 1})");
+  config.service_data_json_file =
+    write_test_file(dir, "service_data.json", R"({"service": 2})");
+  config.command.service_certificate_file =
+    write_test_file(dir, "service_cert.pem", "service certificate");
+  config.command.start.members.push_back(
+    {write_test_file(dir, "member_cert.pem", member_cert.str())});
+  config.command.start.constitution_files = {
+    write_test_file(dir, "constitution.js", "constitution")};
+  config.command.recover.previous_service_identity_file =
+    write_test_file(dir, "previous_identity.pem", "previous identity");
+
+  {
+    INFO("Start reads node data, service data and genesis inputs");
+    const auto inputs = resolve(config, StartType::Start);
+    CHECK(inputs.node_data == json{{"node", 1}});
+    CHECK(inputs.service_data == json{{"service", 2}});
+    REQUIRE(inputs.genesis_info.has_value());
+    CHECK(inputs.genesis_info->members.size() == 1);
+    CHECK(inputs.genesis_info->constitution == "constitution");
+    CHECK(inputs.join_service_cert.empty());
+    CHECK_FALSE(inputs.previous_service_identity.has_value());
+  }
+
+  {
+    INFO("Recover reads node data, service data and the previous identity");
+    const auto inputs = resolve(config, StartType::Recover);
+    CHECK(inputs.node_data == json{{"node", 1}});
+    CHECK(inputs.service_data == json{{"service", 2}});
+    CHECK_FALSE(inputs.genesis_info.has_value());
+    CHECK(inputs.join_service_cert.empty());
+    CHECK(inputs.previous_service_identity == bytes("previous identity"));
+  }
+
+  {
+    INFO("Join reads node data and the service certificate only");
+    auto join_config = config;
+    join_config.service_data_json_file = missing_file;
+    join_config.command.start.constitution_files = {missing_file};
+    join_config.command.recover.previous_service_identity_file = missing_file;
+    const auto inputs = resolve(join_config, StartType::Join);
+    CHECK(inputs.node_data == json{{"node", 1}});
+    CHECK(inputs.service_data.is_null());
+    CHECK_FALSE(inputs.genesis_info.has_value());
+    CHECK(inputs.join_service_cert == bytes("service certificate"));
+    CHECK_FALSE(inputs.previous_service_identity.has_value());
+  }
+
+  {
+    INFO("Inputs required by the start type must be readable");
+    auto no_identity = config;
+    no_identity.command.recover.previous_service_identity_file = "";
+    CHECK(
+      logic_error_message(
+        [&]() { resolve_startup_inputs(no_identity, StartType::Recover); }) ==
+      "Recovery requires the certificate of the previous service identity");
+
+    auto no_service_cert = config;
+    no_service_cert.command.service_certificate_file = missing_file;
+    CHECK(
+      logic_error_message(
+        [&]() { resolve_startup_inputs(no_service_cert, StartType::Join); }) ==
+      fmt::format("Could not read service certificate from {}", missing_file));
+
+    auto no_service_data = config;
+    no_service_data.service_data_json_file = missing_file;
+    for (const auto type : {StartType::Start, StartType::Recover})
+    {
+      CHECK(
+        logic_error_message([&]() {
+          resolve_startup_inputs(no_service_data, type);
+        }) == fmt::format("Could not read service data from {}", missing_file));
+    }
+
+    auto no_node_data = config;
+    no_node_data.node_data_json_file = missing_file;
+    for (const auto type :
+         {StartType::Start, StartType::Join, StartType::Recover})
+    {
+      CHECK(
+        logic_error_message([&]() {
+          resolve_startup_inputs(no_node_data, type);
+        }) == fmt::format("Could not read node data from {}", missing_file));
+    }
+  }
+}
+
+TEST_CASE("Self certificate authentication")
+{
+  NetworkState network;
+  auto tx = network.tables->create_tx();
+  StubNodeContext context;
+  SelfCertAuthnPolicy policy(context);
+  CHECK(policy.get_security_scheme_name() == "self_cert");
+
+  const auto self_kp = ccf::crypto::make_ec_key_pair();
+  const auto self_cert = self_kp->self_sign("CN=Self", valid_from, valid_to);
+  const auto self_der = ccf::crypto::make_verifier(self_cert)->cert_der();
+  std::string error_reason;
+  const auto authenticate = [&](const std::vector<uint8_t>& cert) {
+    error_reason.clear();
+    auto session =
+      std::make_shared<ccf::SessionContext>(ccf::InvalidSessionId, cert);
+    ::http::Request request("/node/create", HTTP_POST);
+    auto rpc_ctx = ccf::make_rpc_context(session, request.build_request());
+    return policy.authenticate(tx, rpc_ctx, error_reason);
+  };
+
+  CHECK(authenticate(self_der) == nullptr);
+  CHECK(error_reason == "Only the node itself can call this endpoint.");
+
+  context.node_id = ccf::compute_node_id_from_kp(self_kp);
+  CHECK(!tx.ro(network.nodes)->has(context.node_id));
+  const auto identity = authenticate(self_der);
+  REQUIRE(identity != nullptr);
+  const auto* cert_identity =
+    dynamic_cast<const AnyCertAuthnIdentity*>(identity.get());
+  REQUIRE(cert_identity != nullptr);
+  CHECK(cert_identity->cert == self_der);
+  CHECK(error_reason.empty());
+
+  CHECK(authenticate(self_cert.raw()) != nullptr);
+
+  const auto issuer = make_test_network_ident();
+  const auto endorsed_cert = ccf::crypto::create_endorsed_cert(
+    self_kp->create_csr("CN=Self"),
+    valid_from,
+    valid_to,
+    issuer->priv_key,
+    issuer->cert);
+  CHECK(authenticate(endorsed_cert.raw()) != nullptr);
+
+  const auto other_kp = ccf::crypto::make_ec_key_pair();
+  const auto other_cert = other_kp->self_sign("CN=Self", valid_from, valid_to);
+  CHECK(authenticate(other_cert.raw()) == nullptr);
+  CHECK(error_reason == "Only the node itself can call this endpoint.");
+
+  NodeInfo other_node;
+  other_node.status = NodeStatus::TRUSTED;
+  tx.rw(network.nodes)->put(ccf::compute_node_id_from_kp(other_kp), other_node);
+  CHECK(authenticate(other_cert.raw()) == nullptr);
+  CHECK(error_reason == "Only the node itself can call this endpoint.");
+
+  CHECK(authenticate({}) == nullptr);
+  CHECK(error_reason == "No caller certificate");
+
+  const auto expired_cert =
+    self_kp->self_sign("CN=Self", "20200101000000Z", "20200102000000Z");
+  CHECK(authenticate(expired_cert.raw()) == nullptr);
+  CHECK(error_reason.contains("after certificate's Not After"));
+
+  const auto future_from =
+    ccf::ds::to_x509_time_string(std::chrono::system_clock::now() + 24h);
+  const auto future_cert = self_kp->self_sign(
+    "CN=Self",
+    future_from,
+    ccf::crypto::compute_cert_valid_to_string(future_from, 1));
+  CHECK(authenticate(future_cert.raw()) == nullptr);
+  CHECK(error_reason.contains("before certificate's Not Before"));
+}
+
+TEST_CASE("Pending-node cleanup uses renewed client certificates")
+{
+  NetworkState network;
+  network.tables->set_encryptor(std::make_shared<ccf::kv::NullTxEncryptor>());
+  StubNodeContext context;
+  context.install_subsystem(std::make_shared<StubNodeConfiguration>());
+
+  const auto self_kp = ccf::crypto::make_ec_key_pair();
+  context.node_id = ccf::compute_node_id_from_kp(self_kp);
+  auto node_cert =
+    self_kp->self_sign("CN=Self", "20200101000000Z", "20200102000000Z");
+
+  const auto pending_node_id =
+    ccf::compute_node_id_from_kp(ccf::crypto::make_ec_key_pair());
+  {
+    auto tx = network.tables->create_tx();
+    NodeInfo pending_node;
+    pending_node.encryption_pub_key = dummy_enc_pubk;
+    pending_node.status = NodeStatus::PENDING;
+    pending_node.pending_last_seen = 0;
+    tx.rw(network.nodes)->put(pending_node_id, pending_node);
+    REQUIRE(tx.commit() == ccf::kv::CommitResult::SUCCESS);
+  }
+
+  auto frontend = std::make_shared<TestNodeRpcFrontend>(network, context);
+  frontend->open();
+  auto rpc_map = std::make_shared<ccf::RPCMap>();
+  rpc_map->register_frontend<ccf::ActorsType::nodes>(frontend);
+  HTTPNodeClient client(rpc_map, [&]() { return node_cert; });
+
+  ::http::Request request(
+    "/node/network/nodes/remove_expired_pending", HTTP_POST);
+  request.set_header(ccf::http::headers::CONTENT_LENGTH, "0");
+  CHECK_FALSE(client.make_request(request));
+  REQUIRE(frontend->last_request != nullptr);
+  CHECK(
+    frontend->last_request->get_response_status() == HTTP_STATUS_UNAUTHORIZED);
+  {
+    auto tx = network.tables->create_tx();
+    CHECK(tx.ro(network.nodes)->has(pending_node_id));
+  }
+
+  node_cert = self_kp->self_sign("CN=Self", valid_from, valid_to);
+  const auto success = client.make_request(request);
+  const auto response = frontend->last_request->serialise_response();
+  INFO(std::string(response.begin(), response.end()));
+  REQUIRE(success);
+  {
+    auto tx = network.tables->create_tx();
+    CHECK_FALSE(tx.ro(network.nodes)->has(pending_node_id));
+  }
 }
 
 TEST_CASE("Add a node to an opening service")
@@ -90,6 +706,7 @@ TEST_CASE("Add a node to an opening service")
   {
     JoinNetworkNodeToNode::In join_input;
     join_input.public_encryption_key = node_public_encryption_key;
+    join_input.mldsa_supported = ccf::crypto::mldsa_supported();
     const auto response =
       frontend_process(frontend, join_input, "join", caller);
 
@@ -98,14 +715,77 @@ TEST_CASE("Add a node to an opening service")
   }
 
   InternalTablesAccess::create_service(
-    gen_tx, network.identity->cert, ccf::TxID{2, 1});
+    gen_tx, network.identity->cert, network.identity->pq_cert, ccf::TxID{2, 1});
   REQUIRE(gen_tx.commit() == ccf::kv::CommitResult::SUCCESS);
   auto tx = network.tables->create_tx();
+
+  INFO("A service with an ML-DSA identity only admits ML-DSA capable nodes");
+  REQUIRE(
+    network.identity->pq_cert.has_value() == ccf::crypto::mldsa_supported());
+  // Without ML-DSA the service has no such identity, and the main flow below
+  // shows that a joiner declaring no support is then accepted
+  if (ccf::crypto::mldsa_supported())
+  {
+    auto pk_der = node_kp->public_key_der();
+    const NodeId joiner_node_id = ccf::crypto::Sha256Hash(pk_der).hex_str();
+    // Nodes of this build without ML-DSA, and nodes that predate the field
+    const std::vector<std::optional<bool>> incapable = {false, std::nullopt};
+    for (const auto& declared : incapable)
+    {
+      JoinNetworkNodeToNode::In join_input;
+      join_input.public_encryption_key = node_public_encryption_key;
+      join_input.mldsa_supported = declared;
+      auto http_response =
+        frontend_process(frontend, join_input, "join", caller);
+      check_error(http_response, HTTP_STATUS_BAD_REQUEST);
+      check_error_message(http_response, "This service has an ML-DSA identity");
+      // Rejected before anything is recorded
+      auto check_tx = network.tables->create_tx();
+      CHECK_FALSE(check_tx.rw(network.nodes)->get(joiner_node_id).has_value());
+    }
+  }
+
+  const NodeId tls_peer{std::string(64, '1')};
+  const std::map<NodeId, std::string> expected_tls_addresses{
+    {tls_peer, "tls-peer.example:8082"}};
+  {
+    auto peers_tx = network.tables->create_tx();
+    auto* peers = peers_tx.rw(network.nodes);
+    const auto add_peer = [peers, &node_public_encryption_key](
+                            const NodeId& id,
+                            NodeStatus status,
+                            const std::optional<std::string>& tls_address) {
+      NodeInfo info;
+      info.encryption_pub_key = node_public_encryption_key;
+      info.status = status;
+      info.node_to_node_interface.published_address =
+        fmt::format("{}.example:8081", id.value());
+      if (tls_address.has_value())
+      {
+        info.node_to_node_tls_interface = NodeInfoNetwork::NodeToNodeInterface{
+          "localhost:8082", tls_address.value()};
+      }
+      peers->put(id, info);
+    };
+    add_peer(
+      tls_peer, NodeStatus::TRUSTED, expected_tls_addresses.at(tls_peer));
+    add_peer(NodeId{std::string(64, '2')}, NodeStatus::TRUSTED, std::nullopt);
+    add_peer(
+      NodeId{std::string(64, '3')},
+      NodeStatus::PENDING,
+      "pending-peer.example:8082");
+    add_peer(
+      NodeId{std::string(64, '4')},
+      NodeStatus::RETIRED,
+      "retired-peer.example:8082");
+    REQUIRE(peers_tx.commit() == ccf::kv::CommitResult::SUCCESS);
+  }
 
   INFO("Add first node which should be trusted straight away");
   {
     JoinNetworkNodeToNode::In join_input;
     join_input.public_encryption_key = node_public_encryption_key;
+    join_input.mldsa_supported = ccf::crypto::mldsa_supported();
     // Join input does not include CSR (1.x)
     join_input.certificate_signing_request = std::nullopt;
 
@@ -119,6 +799,9 @@ TEST_CASE("Add a node to an opening service")
     CHECK(response.network_info.has_value());
     CHECK(response.network_info->identity == *network.identity.get());
     CHECK(response.network_info->public_only == false);
+    CHECK(
+      response.network_info->node_to_node_tls_addresses ==
+      expected_tls_addresses);
     // No endorsed certificate since no CSR was passed in
     CHECK(response.network_info->endorsed_certificate == std::nullopt);
 
@@ -141,6 +824,7 @@ TEST_CASE("Add a node to an opening service")
 
     JoinNetworkNodeToNode::In join_input;
     join_input.public_encryption_key = node_public_encryption_key;
+    join_input.mldsa_supported = ccf::crypto::mldsa_supported();
 
     auto http_response = frontend_process(frontend, join_input, "join", caller);
     CHECK(http_response.status == HTTP_STATUS_OK);
@@ -154,6 +838,9 @@ TEST_CASE("Add a node to an opening service")
       response.network_info->ledger_secrets,
       network.ledger_secrets->get(tx, up_to_ledger_secret_seqno));
     CHECK(response.network_info->identity == *network.identity.get());
+    CHECK(
+      response.network_info->node_to_node_tls_addresses ==
+      expected_tls_addresses);
   }
 
   INFO(
@@ -167,6 +854,7 @@ TEST_CASE("Add a node to an opening service")
     // Network node info is empty (same as before)
     JoinNetworkNodeToNode::In join_input;
     join_input.public_encryption_key = node_public_encryption_key;
+    join_input.mldsa_supported = ccf::crypto::mldsa_supported();
 
     auto http_response =
       frontend_process(frontend, join_input, "join", new_caller);
@@ -175,6 +863,174 @@ TEST_CASE("Add a node to an opening service")
     check_error_message(
       http_response, "A node with the same published node address");
   }
+}
+
+TEST_CASE("Historical snapshot joins wait for identity history")
+{
+  class TestIdentityHistory : public NetworkIdentitySubsystem
+  {
+  public:
+    FetchStatus status = FetchStatus::Retry;
+    CoseEndorsementsChain chain;
+
+    TestIdentityHistory(const std::unique_ptr<NetworkIdentity>& identity) :
+      NetworkIdentitySubsystem(nullptr, nullptr, identity, nullptr)
+    {}
+
+    FetchStatus endorsements_fetching_status() const override
+    {
+      return status;
+    }
+
+    std::optional<CoseEndorsementsChain> get_cose_endorsements_chain(
+      ccf::SeqNo) const override
+    {
+      return chain;
+    }
+  };
+
+  NetworkState network;
+  network.tables->set_encryptor(std::make_shared<ccf::kv::NullTxEncryptor>());
+  network.identity = make_test_network_ident();
+  network.ledger_secrets = std::make_shared<ccf::LedgerSecrets>();
+  network.ledger_secrets->init();
+  {
+    auto tx = network.tables->create_tx();
+    InternalTablesAccess::init_configuration(
+      tx, {0, ConsensusType::CFT, std::nullopt});
+    InternalTablesAccess::create_service(
+      tx, network.identity->cert, network.identity->pq_cert, ccf::TxID{4, 10});
+    REQUIRE(tx.commit() == ccf::kv::CommitResult::SUCCESS);
+  }
+
+  StubNodeContext context;
+  auto history = std::make_shared<TestIdentityHistory>(network.identity);
+  context.install_subsystem(history);
+  NodeRpcFrontend frontend(network, context);
+  frontend.open();
+
+  const auto node_kp = ccf::crypto::make_ec_key_pair();
+  const auto caller = node_kp->self_sign("CN=Joiner", valid_from, valid_to);
+  const auto joining_node_id = ccf::compute_node_id_from_kp(node_kp);
+  JoinNetworkNodeToNode::In in;
+  in.public_encryption_key = ccf::crypto::make_ec_key_pair()->public_key_pem();
+  in.mldsa_supported = true;
+
+  SUBCASE("Historical snapshot")
+  {
+    bool already_trusted = false;
+    SUBCASE("New trusted node") {}
+    SUBCASE("Previously trusted node")
+    {
+      REQUIRE(
+        frontend_process(frontend, in, "join", caller).status ==
+        HTTP_STATUS_OK);
+      already_trusted = true;
+    }
+
+    in.startup_seqno = 5;
+    const auto unavailable = frontend_process(frontend, in, "join", caller);
+    check_error(unavailable, HTTP_STATUS_SERVICE_UNAVAILABLE);
+    const auto error = json::parse(unavailable.body);
+    CHECK(error["error"]["code"] == ccf::errors::NodeCannotHandleRequest);
+    CHECK(
+      error["error"]["message"] ==
+      "Snapshot endorsement chain is still loading for seqno 5");
+    {
+      auto tx = network.tables->create_read_only_tx();
+      CHECK(tx.ro(network.nodes)->has(joining_node_id) == already_trusted);
+    }
+
+    const auto previous_key = ccf::crypto::make_ec_key_pair();
+    history->chain = {ccf::cose::sign_endorsement(
+      *network.identity->get_key_pair(),
+      0,
+      "2.1",
+      "2.9",
+      {},
+      previous_key->public_key_der())};
+    history->status = FetchStatus::Done;
+    const auto available = frontend_process(frontend, in, "join", caller);
+    REQUIRE(available.status == HTTP_STATUS_OK);
+    const auto out = parse_response_body<JoinNetworkNodeToNode::Out>(available);
+    CHECK(out.node_status == NodeStatus::TRUSTED);
+    REQUIRE(out.network_info.has_value());
+    REQUIRE(out.network_info->snapshot_verification_info.has_value());
+    const auto& info = *out.network_info->snapshot_verification_info;
+    CHECK(info.trust_anchor == network.identity->cert);
+    REQUIRE(info.endorsements.size() == 1);
+    CHECK(
+      info.endorsements.front().endorsement.endorsement ==
+      history->chain.front());
+  }
+
+  SUBCASE("A current-identity snapshot needs no historical endorsements")
+  {
+    in.startup_seqno = 10;
+    const auto response = frontend_process(frontend, in, "join", caller);
+    REQUIRE(response.status == HTTP_STATUS_OK);
+    const auto out = parse_response_body<JoinNetworkNodeToNode::Out>(response);
+    REQUIRE(out.network_info.has_value());
+    REQUIRE(out.network_info->snapshot_verification_info.has_value());
+    CHECK(out.network_info->snapshot_verification_info->endorsements.empty());
+  }
+
+  SUBCASE("Public recovery does not wait for live identity history")
+  {
+    context.node_operation->is_public = true;
+    in.startup_seqno = 5;
+    const auto response = frontend_process(frontend, in, "join", caller);
+    REQUIRE(response.status == HTTP_STATUS_OK);
+    const auto out = parse_response_body<JoinNetworkNodeToNode::Out>(response);
+    REQUIRE(out.network_info.has_value());
+    CHECK(out.network_info->public_only);
+  }
+}
+
+TEST_CASE("JWT refresh metrics are thread-safe")
+{
+  NetworkState network;
+  StubNodeContext context;
+  TestNodeRpcFrontend frontend(network, context);
+  frontend.open();
+
+  constexpr size_t worker_count = 4;
+  constexpr size_t iterations = 1'000;
+  std::latch start(worker_count);
+  std::vector<std::thread> workers;
+  workers.reserve(worker_count);
+
+  const ccf::endpoints::RequestCompletedEvent successful_refresh{
+    "POST", "/jwt_keys/refresh", HTTP_STATUS_OK};
+  const ccf::endpoints::RequestCompletedEvent failed_refresh{
+    "POST", "/jwt_keys/refresh", HTTP_STATUS_INTERNAL_SERVER_ERROR};
+
+  auto& node_endpoints = frontend.get_node_endpoints();
+  for (size_t i = 0; i < worker_count; ++i)
+  {
+    workers.emplace_back([&]() {
+      start.arrive_and_wait();
+      for (size_t j = 0; j < iterations; ++j)
+      {
+        node_endpoints.handle_event_request_completed(successful_refresh);
+        node_endpoints.handle_event_request_completed(failed_refresh);
+      }
+    });
+  }
+
+  for (auto& worker : workers)
+  {
+    worker.join();
+  }
+
+  const auto response = frontend_process(
+    frontend, json(), "jwt_keys/refresh/metrics", member_cert, HTTP_GET);
+  REQUIRE(response.status == HTTP_STATUS_OK);
+
+  const auto metrics = parse_response_body<JWTRefreshMetrics>(response);
+  CHECK(metrics.attempts == worker_count * iterations * 2);
+  CHECK(metrics.successes == worker_count * iterations);
+  CHECK(metrics.failures == worker_count * iterations);
 }
 
 TEST_CASE("Add a node to an open service")
@@ -190,6 +1046,8 @@ TEST_CASE("Add a node to an open service")
 
   StubNodeContext context;
   context.node_operation->is_public = true;
+  auto node_configuration = std::make_shared<StubNodeConfiguration>();
+  context.install_subsystem(node_configuration);
   NodeRpcFrontend frontend(network, context);
   frontend.open();
 
@@ -199,7 +1057,7 @@ TEST_CASE("Add a node to an open service")
     up_to_ledger_secret_seqno, make_ledger_secret());
 
   InternalTablesAccess::create_service(
-    gen_tx, network.identity->cert, ccf::TxID{2, 1});
+    gen_tx, network.identity->cert, network.identity->pq_cert, ccf::TxID{2, 1});
   InternalTablesAccess::init_configuration(gen_tx, {1});
   InternalTablesAccess::activate_member(
     gen_tx,
@@ -208,24 +1066,26 @@ TEST_CASE("Add a node to an open service")
       {member_cert, ccf::crypto::make_rsa_key_pair()->public_key_pem()}));
   REQUIRE(InternalTablesAccess::open_service(gen_tx));
   REQUIRE(InternalTablesAccess::endorse_previous_identity(
-    gen_tx, *network.identity->get_key_pair()));
+    gen_tx,
+    *network.identity->get_key_pair(),
+    network.identity->get_pq_key_pair()));
   REQUIRE(gen_tx.commit() == ccf::kv::CommitResult::SUCCESS);
 
   // Node certificate
   ccf::crypto::ECKeyPairPtr node_kp = ccf::crypto::make_ec_key_pair();
   const auto caller = node_kp->self_sign("CN=Joiner", valid_from, valid_to);
 
-  auto tx = network.tables->create_tx();
-
   const auto node_public_encryption_key =
     ccf::crypto::make_ec_key_pair()->public_key_pem();
 
   JoinNetworkNodeToNode::In join_input;
   join_input.public_encryption_key = node_public_encryption_key;
+  join_input.mldsa_supported = ccf::crypto::mldsa_supported();
   join_input.certificate_signing_request = node_kp->create_csr("CN=Joiner");
 
   INFO("Add node once service is open");
   {
+    auto tx = network.tables->create_tx();
     auto http_response = frontend_process(frontend, join_input, "join", caller);
     CHECK(http_response.status == HTTP_STATUS_OK);
 
@@ -254,6 +1114,7 @@ TEST_CASE("Add a node to an open service")
     // Network node info is empty (same as before)
     JoinNetworkNodeToNode::In other_join_input;
     other_join_input.public_encryption_key = node_public_encryption_key;
+    other_join_input.mldsa_supported = ccf::crypto::mldsa_supported();
 
     auto http_response =
       frontend_process(frontend, other_join_input, "join", new_caller);
@@ -277,6 +1138,7 @@ TEST_CASE("Add a node to an open service")
 
   INFO("Trust node and attempt to join");
   {
+    auto tx = network.tables->create_tx();
     // In a real scenario, nodes are trusted via member governance.
     auto joining_node_id = ccf::compute_node_id_from_kp(node_kp);
     InternalTablesAccess::trust_node(
@@ -312,6 +1174,604 @@ TEST_CASE("Add a node to an open service")
     CHECK(
       response.network_info->endorsed_certificate.value() ==
       dummy_endorsed_certificate);
+  }
+
+  INFO("Expired Pending nodes are removed");
+  {
+    const auto self_kp = ccf::crypto::make_ec_key_pair();
+    const auto self_caller =
+      self_kp->self_sign("CN=Self", valid_from, valid_to);
+    context.node_id = ccf::compute_node_id_from_kp(self_kp);
+
+    CHECK(
+      std::chrono::milliseconds(CCFConfig{}.pending_node_timeout) ==
+      std::chrono::hours(1));
+
+    ccf::crypto::ECKeyPairPtr expired_node_kp = ccf::crypto::make_ec_key_pair();
+    const auto expired_node_caller =
+      expired_node_kp->self_sign("CN=Expired Joiner", valid_from, valid_to);
+    const auto expired_node_id = ccf::compute_node_id_from_kp(expired_node_kp);
+
+    JoinNetworkNodeToNode::In expired_join_input;
+    expired_join_input.public_encryption_key =
+      ccf::crypto::make_ec_key_pair()->public_key_pem();
+    expired_join_input.mldsa_supported = ccf::crypto::mldsa_supported();
+    expired_join_input.certificate_signing_request =
+      expired_node_kp->create_csr("CN=Expired Joiner");
+    expired_join_input.node_info_network.node_to_node_interface
+      .published_address = "localhost:1234";
+    expired_join_input.node_info_network.node_to_node_tls_interface =
+      NodeInfoNetwork::NodeToNodeInterface{
+        "localhost:8082", "peer.example:8082"};
+
+    auto http_response = frontend_process(
+      frontend, expired_join_input, "join", expired_node_caller);
+    CHECK(http_response.status == HTTP_STATUS_OK);
+
+    {
+      auto verify_tx = network.tables->create_tx();
+      auto nodes = verify_tx.ro(network.nodes);
+      const auto node_info = nodes->get(expired_node_id);
+      REQUIRE(node_info.has_value());
+      REQUIRE(node_info->pending_last_seen.has_value());
+      CHECK(
+        node_info->node_to_node_tls_interface ==
+        expired_join_input.node_info_network.node_to_node_tls_interface);
+
+      nlohmann::json node_info_json = node_info.value();
+      CHECK(
+        node_info_json.get<NodeInfo>().pending_last_seen ==
+        node_info->pending_last_seen);
+      node_info_json.erase("pending_last_seen");
+      CHECK(!node_info_json.get<NodeInfo>().pending_last_seen.has_value());
+    }
+
+    const auto get_node = [&](const NodeId& id) {
+      auto verify_tx = network.tables->create_tx();
+      const auto node_info = verify_tx.ro(network.nodes)->get(id);
+      REQUIRE(node_info.has_value());
+      return node_info.value();
+    };
+    const auto now_ms = []() {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+    };
+    const auto set_last_seen =
+      [&](const NodeId& id, std::optional<int64_t> last_seen) {
+        auto age_tx = network.tables->create_tx();
+        auto nodes = age_tx.rw(network.nodes);
+        auto node_info = nodes->get(id);
+        REQUIRE(node_info.has_value());
+        node_info->pending_last_seen = last_seen;
+        nodes->put(id, node_info.value());
+        REQUIRE(age_tx.commit() == ccf::kv::CommitResult::SUCCESS);
+      };
+    const auto cleanup = [&]() {
+      const auto response = frontend_process(
+        frontend, nullptr, "network/nodes/remove_expired_pending", self_caller);
+      REQUIRE(response.status == HTTP_STATUS_OK);
+      CHECK(!response.headers.contains(ccf::http::headers::LOCATION));
+    };
+
+    for (const auto timestamp :
+         {std::optional<int64_t>{},
+          std::optional<int64_t>{-1},
+          std::optional<int64_t>{std::numeric_limits<int64_t>::max()}})
+    {
+      set_last_seen(expired_node_id, timestamp);
+      const auto before = now_ms();
+      cleanup();
+      const auto last_seen = get_node(expired_node_id).pending_last_seen;
+      REQUIRE(last_seen.has_value());
+      CHECK(last_seen.value() >= before);
+      CHECK(last_seen.value() <= now_ms());
+      CHECK(
+        get_node(expired_node_id).node_to_node_tls_interface ==
+        expired_join_input.node_info_network.node_to_node_tls_interface);
+    }
+
+    const auto stale_pending_last_seen = now_ms() -
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::minutes(31))
+        .count();
+    set_last_seen(expired_node_id, stale_pending_last_seen);
+
+    auto consensus = std::make_shared<ccf::kv::test::StubConsensus>();
+    consensus->state = ccf::kv::test::StubConsensus::Backup;
+    frontend.set_consensus_and_history(consensus.get(), nullptr);
+    context.node_operation->can_replicate_result = false;
+
+    http_response = frontend_process(
+      frontend, expired_join_input, "join", expired_node_caller);
+    CHECK(http_response.status != HTTP_STATUS_OK);
+    CHECK(
+      get_node(expired_node_id).pending_last_seen == stale_pending_last_seen);
+
+    cleanup();
+    CHECK(
+      get_node(expired_node_id).pending_last_seen == stale_pending_last_seen);
+
+    consensus->state = ccf::kv::test::StubConsensus::Primary;
+    context.node_operation->can_replicate_result = true;
+    const auto before_retry = now_ms();
+    http_response = frontend_process(
+      frontend, expired_join_input, "join", expired_node_caller);
+    CHECK(http_response.status == HTTP_STATUS_OK);
+    const auto refreshed = get_node(expired_node_id).pending_last_seen;
+    REQUIRE(refreshed.has_value());
+    CHECK(refreshed.value() >= before_retry);
+    CHECK(refreshed.value() <= now_ms());
+    cleanup();
+    CHECK(get_node(expired_node_id).pending_last_seen == refreshed);
+
+    const auto expired = now_ms() -
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::hours(2))
+        .count();
+    const auto trusted_node_id = ccf::compute_node_id_from_kp(node_kp);
+    set_last_seen(expired_node_id, expired);
+    set_last_seen(trusted_node_id, expired);
+
+    for (const auto timeout : {"0s", "1h"})
+    {
+      node_configuration->config.pending_node_timeout = {timeout};
+      for (const auto& other_caller : {caller, expired_node_caller})
+      {
+        const auto response = frontend_process(
+          frontend,
+          nullptr,
+          "network/nodes/remove_expired_pending",
+          other_caller);
+        CHECK(response.status == HTTP_STATUS_UNAUTHORIZED);
+        check_error_message(
+          response, "Only the node itself can call this endpoint.");
+        CHECK(get_node(expired_node_id).pending_last_seen == expired);
+        CHECK(get_node(trusted_node_id).pending_last_seen == expired);
+      }
+    }
+
+    node_configuration->config.pending_node_timeout = {"0s"};
+    cleanup();
+    CHECK(get_node(expired_node_id).pending_last_seen == expired);
+    CHECK(get_node(expired_node_id).status == NodeStatus::PENDING);
+
+    node_configuration->config.pending_node_timeout = {"1h"};
+    cleanup();
+    {
+      auto verify_tx = network.tables->create_tx();
+      CHECK(!verify_tx.ro(network.nodes)->has(expired_node_id));
+    }
+    CHECK(get_node(trusted_node_id).status == NodeStatus::TRUSTED);
+    CHECK(get_node(trusted_node_id).pending_last_seen == expired);
+  }
+}
+
+TEST_CASE("File range parsing preserves half-open bounds")
+{
+  struct Case
+  {
+    std::string header;
+    size_t total_size;
+    size_t start;
+    size_t end;
+  };
+
+  const auto max = std::numeric_limits<size_t>::max();
+  const std::vector<Case> cases = {
+    {"bytes=0-0", 100, 0, 1},
+    {"bytes=0-99", 100, 0, 100},
+    {"bytes=10-19", 100, 10, 20},
+    {"bytes=99-99", 100, 99, 100},
+    {"bytes=0-100", 100, 0, 100},
+    {"bytes=10-100", 100, 10, 100},
+    {fmt::format("bytes=0-{}", max), 100, 0, 100},
+    {"bytes=0-", 100, 0, 100},
+    {"bytes=10-", 100, 10, 100},
+    {"bytes=99-", 100, 99, 100},
+    {"bytes=-1", 100, 99, 100},
+    {"bytes=-20", 100, 80, 100},
+    {"bytes=-100", 100, 0, 100},
+    {"bytes=-101", 100, 0, 100},
+    {fmt::format("bytes=-{}", max), 100, 0, 100},
+    {"bytes=010-019", 100, 10, 20},
+    {"bytes=10x-19y", 100, 10, 20},
+    {"bytes=10 -19 ", 100, 10, 20},
+    {"bytes=0x10-0x20", 100, 0, 1},
+    {"bytes=0-9=ignored", 100, 0, 10},
+    {"bytes=-20xyz", 100, 80, 100},
+    {"bytes=10tail-", 100, 10, 100},
+    {"bytes=-0", 100, 100, 100},
+    {"bytes=50-49", 100, 50, 50},
+    {"bytes=100-", 100, 100, 100},
+    {"bytes=100-100", 100, 100, 100},
+    {"bytes=0-0", 1, 0, 1},
+    {"bytes=-1", 1, 0, 1},
+    {fmt::format("bytes=0-{}", max), max, 0, max},
+    {fmt::format("bytes={}-{}", max - 1, max), max, max - 1, max},
+    {fmt::format("bytes={}-", max - 1), max, max - 1, max},
+    {fmt::format("bytes=-{}", max), max, 0, max},
+    {fmt::format("bytes={}-", max), max, max, max},
+    {fmt::format("bytes={}-{}", max, max), max, max, max}};
+
+  for (const auto& test : cases)
+  {
+    INFO(test.header, ", total_size=", test.total_size);
+    const auto parsed =
+      ccf::node::detail::parse_range_header(test.header, test.total_size);
+    REQUIRE(std::holds_alternative<ccf::node::detail::FileRange>(parsed));
+    const auto& range = std::get<ccf::node::detail::FileRange>(parsed);
+    CHECK(range.start == test.start);
+    CHECK(range.end == test.end);
+  }
+}
+
+TEST_CASE("File range parsing preserves exact errors")
+{
+  struct Case
+  {
+    std::string header;
+    std::string error;
+  };
+
+  const auto overflow =
+    std::to_string(std::numeric_limits<size_t>::max()) + "0";
+  const std::vector<Case> cases = {
+    {"", "Only 'bytes' is supported as a Range header unit"},
+    {"items=0-1", "Only 'bytes' is supported as a Range header unit"},
+    {"Bytes=0-1", "Only 'bytes' is supported as a Range header unit"},
+    {"bytes =0-1", "Only 'bytes' is supported as a Range header unit"},
+    {" bytes=0-1", "Only 'bytes' is supported as a Range header unit"},
+    {"bytes", "Invalid format, cannot parse range in bytes"},
+    {"bytes=", "Invalid format, cannot parse range in bytes="},
+    {"bytes=0", "Invalid format, cannot parse range in bytes=0"},
+    {"bytes=0--1", "Invalid format, cannot parse range in bytes=0--1"},
+    {"bytes=-1-5", "Invalid format, cannot parse range in bytes=-1-5"},
+    {"bytes=0-1-2", "Invalid format, cannot parse range in bytes=0-1-2"},
+    {"bytes=0-1,2-3", "Multiple ranges are not supported"},
+    {"bytes=0-1,", "Multiple ranges are not supported"},
+    {"bytes=foo,bar", "Multiple ranges are not supported"},
+    {"bytes=-", "Invalid range: Must contain range-start or range-end"},
+    {"bytes=foo-9", "Unable to parse start of range value foo in bytes=foo-9"},
+    {"bytes=0-foo", "Unable to parse end of range value foo in bytes=0-foo"},
+    {"bytes=-foo",
+     "Unable to parse end of range offset value foo in bytes=-foo"},
+    {"bytes= 1-2", "Unable to parse start of range value  1 in bytes= 1-2"},
+    {"bytes=1- 2", "Unable to parse end of range value  2 in bytes=1- 2"},
+    {"bytes=- 2", "Unable to parse end of range offset value  2 in bytes=- 2"},
+    {"bytes=+1-2", "Unable to parse start of range value +1 in bytes=+1-2"},
+    {"bytes=1-+2", "Unable to parse end of range value +2 in bytes=1-+2"},
+    {"bytes=-+2", "Unable to parse end of range offset value +2 in bytes=-+2"},
+    {"bytes==0-1", "Unable to parse start of range value =0 in bytes==0-1"},
+    {"bytes=101-", "Start of range 101 is larger than total file size 100"},
+    {"bytes=101-foo", "Start of range 101 is larger than total file size 100"},
+    {"bytes=50-48", "Invalid range: Start (50) and end (49) out of order"},
+    {"bytes=99-0", "Invalid range: Start (99) and end (1) out of order"},
+    {fmt::format("bytes={}-", overflow),
+     fmt::format(
+       "Unable to parse start of range value {} in bytes={}-",
+       overflow,
+       overflow)},
+    {fmt::format("bytes=0-{}", overflow),
+     fmt::format(
+       "Unable to parse end of range value {} in bytes=0-{}",
+       overflow,
+       overflow)},
+    {fmt::format("bytes=-{}", overflow),
+     fmt::format(
+       "Unable to parse end of range offset value {} in bytes=-{}",
+       overflow,
+       overflow)}};
+
+  for (const auto& test : cases)
+  {
+    INFO(test.header);
+    const auto parsed = ccf::node::detail::parse_range_header(test.header, 100);
+    REQUIRE(std::holds_alternative<std::string>(parsed));
+    CHECK(std::get<std::string>(parsed) == test.error);
+  }
+}
+
+TEST_CASE("File range responses preserve GET and HEAD metadata")
+{
+  const ScopedTempDir dir;
+  std::string contents;
+  for (size_t i = 0; i < 100; ++i)
+  {
+    contents.push_back(static_cast<char>(i));
+  }
+  const auto path = write_test_file(dir, "range.bin", contents);
+  const std::vector<uint8_t> bytes(contents.begin(), contents.end());
+  const auto full_digest = ccf::node::format_repr_digest(
+    "sha-256", ccf::crypto::MDType::SHA256, bytes.data(), bytes.size());
+
+  struct Case
+  {
+    std::optional<std::string> header;
+    size_t start;
+    size_t end;
+  };
+
+  const std::vector<Case> cases = {
+    {std::nullopt, 0, 100},
+    {"bytes=10-19", 10, 20},
+    {"bytes=10-", 10, 100},
+    {"bytes=-20", 80, 100},
+    {"bytes=-101", 0, 100},
+    {fmt::format("bytes=0-{}", std::numeric_limits<size_t>::max()), 0, 100},
+    {"bytes=10junk-19junk", 10, 20}};
+
+  for (const auto& test : cases)
+  {
+    for (const auto verb : {HTTP_GET, HTTP_HEAD})
+    {
+      for (const auto want_digest : {false, true})
+      {
+        INFO(
+          test.header.value_or("<absent>"),
+          ", verb=",
+          verb,
+          ", want_digest=",
+          want_digest);
+        ccf::http::HeaderMap request_headers;
+        if (test.header.has_value())
+        {
+          request_headers[ccf::http::headers::RANGE] = test.header.value();
+        }
+        if (want_digest)
+        {
+          request_headers[ccf::http::headers::WANT_REPR_DIGEST] = "sha-256=1";
+        }
+        const auto response = file_range_response(path, verb, request_headers);
+        const auto headers = response->get_response_headers();
+        CHECK(
+          response->get_response_status() ==
+          (test.header.has_value() ? HTTP_STATUS_PARTIAL_CONTENT :
+                                     HTTP_STATUS_OK));
+        CHECK(headers.at("x-file") == "test-file");
+        CHECK(headers.at("accept-ranges") == "bytes");
+        CHECK(
+          headers.at(ccf::http::headers::CONTENT_TYPE) ==
+          ccf::http::headervalues::contenttype::OCTET_STREAM);
+        if (test.header.has_value())
+        {
+          CHECK(
+            headers.at(ccf::http::headers::CONTENT_RANGE) ==
+            fmt::format("bytes {}-{}/100", test.start, test.end - 1));
+        }
+        else
+        {
+          CHECK_FALSE(headers.contains(ccf::http::headers::CONTENT_RANGE));
+        }
+        const std::vector<uint8_t> expected(
+          bytes.begin() + test.start, bytes.begin() + test.end);
+        CHECK(
+          headers.at(ccf::http::headers::ETAG) ==
+          fmt::format(
+            "\"{}\"",
+            ccf::node::format_repr_digest(
+              "sha-256",
+              ccf::crypto::MDType::SHA256,
+              expected.data(),
+              expected.size())));
+        if (want_digest)
+        {
+          CHECK(headers.at(ccf::http::headers::REPR_DIGEST) == full_digest);
+        }
+        else
+        {
+          CHECK_FALSE(headers.contains(ccf::http::headers::REPR_DIGEST));
+        }
+        if (verb == HTTP_HEAD)
+        {
+          CHECK(response->get_response_body().empty());
+          CHECK(
+            headers.at(ccf::http::headers::CONTENT_LENGTH) ==
+            std::to_string(expected.size()));
+        }
+        else
+        {
+          CHECK(response->get_response_body() == expected);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("File range responses reject invalid and empty ranges before reading")
+{
+  const ScopedTempDir dir;
+  const auto path = write_test_file(dir, "range.bin", std::string(100, 'x'));
+
+  struct Case
+  {
+    std::string header;
+    std::string error;
+  };
+
+  const std::vector<Case> cases = {
+    {"items=0-1", "Only 'bytes' is supported as a Range header unit"},
+    {"bytes=0-1,2-3", "Multiple ranges are not supported"},
+    {"bytes=", "Invalid format, cannot parse range in bytes="},
+    {"bytes=foo-9", "Unable to parse start of range value foo in bytes=foo-9"},
+    {"bytes=0-foo", "Unable to parse end of range value foo in bytes=0-foo"},
+    {"bytes=-foo",
+     "Unable to parse end of range offset value foo in bytes=-foo"},
+    {"bytes=101-", "Start of range 101 is larger than total file size 100"},
+    {"bytes=-", "Invalid range: Must contain range-start or range-end"},
+    {"bytes=50-48", "Invalid range: Start (50) and end (49) out of order"},
+    {"bytes=-0", "Invalid range: Start (100) and end (100) out of order"},
+    {"bytes=50-49", "Invalid range: Start (50) and end (50) out of order"},
+    {"bytes=100-", "Invalid range: Start (100) and end (100) out of order"},
+    {"bytes=100-100", "Invalid range: Start (100) and end (100) out of order"}};
+
+  for (const auto& test : cases)
+  {
+    for (const auto verb : {HTTP_GET, HTTP_HEAD})
+    {
+      INFO(test.header, ", verb=", verb);
+      const auto response = file_range_response(
+        path,
+        verb,
+        {{ccf::http::headers::RANGE, test.header},
+         {ccf::http::headers::WANT_REPR_DIGEST, "sha-256=1"},
+         {ccf::http::headers::IF_NONE_MATCH, "*"}});
+      CHECK(response->get_response_status() == HTTP_STATUS_BAD_REQUEST);
+      const auto headers = response->get_response_headers();
+      CHECK(headers.at("x-file") == "test-file");
+      CHECK(headers.at("accept-ranges") == "bytes");
+      CHECK_FALSE(headers.contains(ccf::http::headers::ETAG));
+      CHECK_FALSE(headers.contains(ccf::http::headers::REPR_DIGEST));
+      CHECK_FALSE(headers.contains(ccf::http::headers::CONTENT_RANGE));
+      if (verb == HTTP_GET)
+      {
+        const auto body = json::parse(response->get_response_body());
+        CHECK(body["error"]["code"] == ccf::errors::InvalidHeaderValue);
+        CHECK(body["error"]["message"] == test.error);
+      }
+      else
+      {
+        CHECK(response->get_response_body().empty());
+      }
+    }
+  }
+}
+
+TEST_CASE(
+  "File range responses reject empty files before setting range headers")
+{
+  const ScopedTempDir dir;
+  const auto path = write_test_file(dir, "empty.bin", "");
+  for (const auto verb : {HTTP_GET, HTTP_HEAD})
+  {
+    const auto response = file_range_response(
+      path,
+      verb,
+      {{ccf::http::headers::RANGE, "invalid"},
+       {ccf::http::headers::WANT_REPR_DIGEST, "sha-256=1"},
+       {ccf::http::headers::IF_NONE_MATCH, "*"}});
+    CHECK(response->get_response_status() == HTTP_STATUS_INTERNAL_SERVER_ERROR);
+    const auto headers = response->get_response_headers();
+    CHECK(headers.at("x-file") == "test-file");
+    CHECK_FALSE(headers.contains("accept-ranges"));
+    CHECK_FALSE(headers.contains(ccf::http::headers::ETAG));
+    CHECK_FALSE(headers.contains(ccf::http::headers::REPR_DIGEST));
+    if (verb == HTTP_GET)
+    {
+      const auto body = json::parse(response->get_response_body());
+      CHECK(body["error"]["code"] == ccf::errors::EmptyFile);
+      CHECK(body["error"]["message"] == "Found empty file");
+    }
+    else
+    {
+      CHECK(response->get_response_body().empty());
+    }
+  }
+}
+
+TEST_CASE(
+  "File range conditional responses preserve digest and header ordering")
+{
+  const ScopedTempDir dir;
+  const std::string contents = "0123456789";
+  const auto path = write_test_file(dir, "range.bin", contents);
+  const std::vector<uint8_t> bytes(contents.begin(), contents.end());
+  const auto full_digest = ccf::node::format_repr_digest(
+    "sha-256", ccf::crypto::MDType::SHA256, bytes.data(), bytes.size());
+  for (const auto with_range : {false, true})
+  {
+    ccf::http::HeaderMap request_headers;
+    if (with_range)
+    {
+      request_headers[ccf::http::headers::RANGE] = "bytes=2-4";
+    }
+    const auto initial = file_range_response(path, HTTP_GET, request_headers);
+    const auto etag =
+      initial->get_response_headers().at(ccf::http::headers::ETAG);
+    const auto& body = initial->get_response_body();
+    const std::vector<std::string> matches = {
+      "*",
+      etag,
+      fmt::format(
+        "\"{}\"",
+        ccf::node::format_repr_digest(
+          "sha-384", ccf::crypto::MDType::SHA384, body.data(), body.size())),
+      fmt::format(
+        "\"{}\"",
+        ccf::node::format_repr_digest(
+          "sha-512", ccf::crypto::MDType::SHA512, body.data(), body.size()))};
+    for (const auto verb : {HTTP_GET, HTTP_HEAD})
+    {
+      for (const auto want_digest : {false, true})
+      {
+        auto headers = request_headers;
+        if (want_digest)
+        {
+          headers[ccf::http::headers::WANT_REPR_DIGEST] = "sha-256=1";
+        }
+        for (const auto& match : matches)
+        {
+          INFO(with_range, ", verb=", verb, ", If-None-Match=", match);
+          headers[ccf::http::headers::IF_NONE_MATCH] = match;
+          const auto response = file_range_response(path, verb, headers);
+          CHECK(response->get_response_status() == HTTP_STATUS_NOT_MODIFIED);
+          CHECK(response->get_response_body().empty());
+          const auto response_headers = response->get_response_headers();
+          CHECK(response_headers.at("x-file") == "test-file");
+          CHECK(response_headers.at("accept-ranges") == "bytes");
+          CHECK(response_headers.at(ccf::http::headers::ETAG) == etag);
+          CHECK_FALSE(
+            response_headers.contains(ccf::http::headers::CONTENT_TYPE));
+          CHECK_FALSE(
+            response_headers.contains(ccf::http::headers::CONTENT_RANGE));
+          CHECK_FALSE(
+            response_headers.contains(ccf::http::headers::CONTENT_LENGTH));
+          if (want_digest)
+          {
+            CHECK(
+              response_headers.at(ccf::http::headers::REPR_DIGEST) ==
+              full_digest);
+          }
+          else
+          {
+            CHECK_FALSE(
+              response_headers.contains(ccf::http::headers::REPR_DIGEST));
+          }
+        }
+        headers[ccf::http::headers::IF_NONE_MATCH] = "\"different\"";
+        const auto response = file_range_response(path, verb, headers);
+        CHECK(
+          response->get_response_status() ==
+          (with_range ? HTTP_STATUS_PARTIAL_CONTENT : HTTP_STATUS_OK));
+        CHECK(
+          response->get_response_headers().at(ccf::http::headers::ETAG) ==
+          etag);
+
+        for (const auto& invalid_match :
+             std::vector<std::string>{"not etags", fmt::format("W/{}", etag)})
+        {
+          headers[ccf::http::headers::IF_NONE_MATCH] = invalid_match;
+          const auto invalid_response =
+            file_range_response(path, verb, headers);
+          CHECK(
+            invalid_response->get_response_status() == HTTP_STATUS_BAD_REQUEST);
+          CHECK(
+            invalid_response->get_response_headers().at(
+              ccf::http::headers::ETAG) == etag);
+          if (verb == HTTP_GET)
+          {
+            const auto error =
+              json::parse(invalid_response->get_response_body())["error"];
+            CHECK(error["code"] == ccf::errors::InvalidHeaderValue);
+            CHECK(error["message"] == "Invalid If-Match header");
+          }
+          else
+          {
+            CHECK(invalid_response->get_response_body().empty());
+          }
+        }
+      }
+    }
   }
 }
 

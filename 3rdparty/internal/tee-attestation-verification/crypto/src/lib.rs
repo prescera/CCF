@@ -1,20 +1,32 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![doc(test(attr(deny(warnings), allow(dead_code))))]
+
 //! Cryptographic backend for certificate and signature verification.
 //!
 //! Supports crypto backends via feature flags:
 //! - `crypto_openssl` - OpenSSL-based (not available on WASM)
-//! - `crypto_pure_rust` - Pure Rust
 //! - `crypto_webcrypto` - WebCrypto-based async verification for WASM
+//! - `crypto_windows` - Windows CNG and Crypt32
 
 use std::time::Duration;
 
 pub mod base64;
 pub mod hex;
+// OpenSSL enforces its own path policy. Keep the shared policy tests on all backends.
+mod x509_extension;
+#[cfg(any(
+    test,
+    crypto_backend = "crypto_windows",
+    crypto_backend = "crypto_webcrypto"
+))]
 mod x509_policy;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const DUPLICATE_EXTENSION: &str = "Certificate has a duplicate extension";
 
 mod signature;
 
@@ -83,6 +95,9 @@ pub trait CertificateBackend {
     fn get_public_key(cert: &Self::Certificate) -> Result<Vec<u8>>;
 
     /// Extract an extension value by dotted-decimal OID.
+    ///
+    /// Fails if the certificate has more than one extension with this OID,
+    /// which RFC 5280 section 4.2 forbids.
     fn get_extension_value_by_oid(cert: &Self::Certificate, oid: &str) -> Result<Option<Vec<u8>>>;
 
     /// Return the certificate subject distinguished name for diagnostics.
@@ -116,6 +131,13 @@ pub trait CertificateBackend {
 
     /// Return decoded RFC 5280 keyUsage metadata if present.
     fn key_usage(cert: &Self::Certificate) -> Result<Option<KeyUsage>>;
+
+    /// Get the extended key usage OIDs in dotted-decimal form, if present.
+    fn extended_key_usage(cert: &Self::Certificate) -> Result<Option<Vec<String>>> {
+        Self::get_extension_value_by_oid(cert, x509_extension::EXTENDED_KEY_USAGE_OID)?
+            .map(|value| x509_extension::extended_key_usage(&value))
+            .transpose()
+    }
 
     /// Return the criticality of an extension by dotted-decimal OID if present.
     fn extension_criticality(cert: &Self::Certificate, oid: &str) -> Result<Option<bool>>;
@@ -213,22 +235,19 @@ where
 
 #[cfg(crypto_backend = "crypto_openssl")]
 pub(crate) mod crypto_openssl;
-#[cfg(crypto_backend = "crypto_pure_rust")]
-pub(crate) mod crypto_pure_rust;
 #[cfg(crypto_backend = "crypto_webcrypto")]
 pub(crate) mod crypto_webcrypto;
-#[cfg(any(
-    crypto_backend = "crypto_pure_rust",
-    crypto_backend = "crypto_webcrypto"
-))]
+#[cfg(crypto_backend = "crypto_windows")]
+pub(crate) mod crypto_windows;
+#[cfg(crypto_backend = "crypto_webcrypto")]
 mod x509_certificate;
 
 #[cfg(crypto_backend = "crypto_openssl")]
 pub type Crypto = crypto_openssl::Crypto;
-#[cfg(crypto_backend = "crypto_pure_rust")]
-pub type Crypto = crypto_pure_rust::Crypto;
 #[cfg(crypto_backend = "crypto_webcrypto")]
 pub type Crypto = crypto_webcrypto::Crypto;
+#[cfg(crypto_backend = "crypto_windows")]
+pub type Crypto = crypto_windows::Crypto;
 
 /// The certificate type for the active crypto backend.
 pub type Key = <Crypto as AsyncCryptoBackend>::Key;

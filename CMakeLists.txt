@@ -78,6 +78,7 @@ if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
   )
 endif()
 
+include(${CCF_DIR}/cmake/stacktrace.cmake)
 include(${CCF_DIR}/cmake/cpack_settings.cmake)
 
 message(STATUS "CMAKE_INSTALL_PREFIX is '${CMAKE_INSTALL_PREFIX}'")
@@ -131,16 +132,17 @@ option(BUILD_END_TO_END_TESTS "Build end to end tests" ON)
 option(COVERAGE "Enable coverage mapping" OFF)
 option(SHUFFLE_SUITE "Shuffle end to end test suite" OFF)
 option(LONG_TESTS "Enable long end-to-end tests" OFF)
+option(
+  TEST_MLDSA
+  "Run ML-DSA key tests, which require OpenSSL 3.5 or newer"
+  OFF
+)
 option(USE_SNMALLOC "Link against snmalloc" ON)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/snmalloc.cmake)
 
 option(CLANG_TIDY "Run clang-tidy on the codebase" OFF)
 
-option(
-  GLIBCXX_DEBUG
-  "Enable libstdc++ debug mode (_GLIBCXX_DEBUG). Disables the submit binary (which links against Arrow, not built with _GLIBCXX_DEBUG)."
-  OFF
-)
+option(GLIBCXX_DEBUG "Enable libstdc++ debug mode (_GLIBCXX_DEBUG)." OFF)
 if(GLIBCXX_DEBUG)
   add_compile_definitions(_GLIBCXX_DEBUG)
 endif()
@@ -168,9 +170,14 @@ include_directories(${CCF_DIR}/src)
 
 set(CCF_3RD_PARTY_EXPORTED_DIR "${CCF_DIR}/3rdparty/exported")
 set(CCF_3RD_PARTY_INTERNAL_DIR "${CCF_DIR}/3rdparty/internal")
+set(
+  TAV_INCLUDE_DIR
+  "${CCF_3RD_PARTY_INTERNAL_DIR}/tee-attestation-verification/ffi/include"
+)
 
 include_directories(SYSTEM ${CCF_3RD_PARTY_EXPORTED_DIR})
 include_directories(SYSTEM ${CCF_3RD_PARTY_INTERNAL_DIR})
+include_directories(SYSTEM ${TAV_INCLUDE_DIR})
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tools.cmake)
 
@@ -178,6 +185,29 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/cmake/tools.cmake DESTINATION cmake)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ccf_app.cmake)
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ccf_app.cmake DESTINATION cmake)
+install(
+  DIRECTORY ${CCF_DIR}/src/rust/ccf-app/
+  DESTINATION share/ccf/src/rust/ccf-app
+  PATTERN target EXCLUDE
+)
+install(
+  FILES ${CCF_DIR}/samples/apps/main.cpp
+  DESTINATION share/ccf/rust
+  RENAME app_main.cpp
+)
+
+add_library(ccf_rust_app_bridge OBJECT ${CCF_DIR}/src/rust/app_bridge.cpp)
+set_property(TARGET ccf_rust_app_bridge PROPERTY POSITION_INDEPENDENT_CODE ON)
+add_san(ccf_rust_app_bridge)
+add_hardening(ccf_rust_app_bridge)
+add_tidy(ccf_rust_app_bridge)
+add_warning_checks(ccf_rust_app_bridge)
+enable_coverage(ccf_rust_app_bridge)
+install(
+  TARGETS ccf_rust_app_bridge
+  EXPORT ccf
+  OBJECTS DESTINATION lib/ccf/objects
+)
 
 # Copy and install CCF utilities
 set(CCF_UTILITIES keygenerator.sh submit_recovery_share.sh)
@@ -227,14 +257,9 @@ include(${CCF_DIR}/cmake/ccf_rs.cmake)
 include(${CCF_DIR}/cmake/threading.cmake)
 include(${CCF_DIR}/cmake/crypto.cmake)
 include(${CCF_DIR}/cmake/quickjs.cmake)
-include(${CCF_DIR}/cmake/evercbor.cmake)
 
 # Launcher library
-list(
-  APPEND CCF_LAUNCHER_SOURCES
-  ${CCF_DIR}/src/host/run.cpp
-  ${CCF_DIR}/src/host/env.cpp
-)
+list(APPEND CCF_LAUNCHER_SOURCES ${CCF_DIR}/src/host/run.cpp)
 
 add_ccf_static_library(
   ccf_launcher
@@ -263,13 +288,17 @@ add_ccf_static_library(
   SRCS ${CCF_DIR}/src/pal/attestation.cpp ${CCF_DIR}/src/pal/attestation_tdx.cpp
   LINK_LIBS ccfcrypto
 )
+target_include_directories(
+  ccf_pal
+  PRIVATE ${CCF_DIR}/3rdparty/internal/tee-attestation-verification/ffi/include
+)
 
-# The Intel TDX shim calls libcnap over its C ABI. The symbols themselves arrive
-# through ccfcrypto, which links the aggregate Rust staticlib that cnap-ffi is
+# The Intel TDX shim calls libtav over its C ABI. The symbols themselves arrive
+# through ccfcrypto, which links the aggregate Rust staticlib that tav-ffi is
 # built into (see cmake/ccf_rs.cmake); only the header is needed here. It is
-# PRIVATE because no CCF public header exposes a cnap type, so an application
+# PRIVATE because no CCF public header exposes a tav type, so an application
 # building against an installed CCF never needs it.
-target_include_directories(ccf_pal PRIVATE ${CNAP_DIR}/crates/cnap-ffi/include)
+target_include_directories(ccf_pal PRIVATE ${TAV_DIR}/crates/tav-ffi/include)
 
 # CCF js lib
 add_ccf_static_library(
@@ -287,18 +316,45 @@ add_ccf_static_library(
     ${CCF_DIR}/src/js/extensions/ccf/converters.cpp
     ${CCF_DIR}/src/js/extensions/ccf/crypto.cpp
     ${CCF_DIR}/src/js/extensions/ccf/gov.cpp
-    ${CCF_DIR}/src/js/extensions/ccf/gov_effects.cpp
     ${CCF_DIR}/src/js/extensions/ccf/historical.cpp
     ${CCF_DIR}/src/js/extensions/ccf/kv.cpp
-    ${CCF_DIR}/src/js/extensions/ccf/network.cpp
-    ${CCF_DIR}/src/js/extensions/ccf/node.cpp
     ${CCF_DIR}/src/js/extensions/ccf/rpc.cpp
     ${CCF_DIR}/src/js/extensions/ccf/request.cpp
     ${CCF_DIR}/src/js/registry.cpp
+    ${CCF_DIR}/src/node/gov/extensions/gov_effects.cpp
+    ${CCF_DIR}/src/node/gov/extensions/network.cpp
+    ${CCF_DIR}/src/node/gov/extensions/node.cpp
+    ${CCF_DIR}/src/pal/uvm_endorsements.cpp
   LINK_LIBS ccfcrypto quickjs ccf_pal
 )
 
 # CCF kv lib
+option(CCF_KV_TRACING "Enable test-only KV semantic trace capture" OFF)
+set(
+  CCF_KV_TRACE_CHECKER
+  ""
+  CACHE FILEPATH
+  "Existing Lean KV trace checker executable"
+)
+set(
+  CCF_KV_TRACE_TIMEOUT
+  "900"
+  CACHE STRING
+  "Timeout in seconds for each KV trace capture or replay subprocess"
+)
+set(
+  CCF_KV_FUZZ_SEEDS
+  "8"
+  CACHE STRING
+  "Number of bounded concurrent KV fuzz seeds checked by trace replay"
+)
+set(CCF_KV_FUZZ_SEED_START "0" CACHE STRING "First concurrent KV fuzz seed")
+if(CCF_KV_TRACING)
+  # Tracing changes the layout of internal KV types, so every target in the
+  # build must agree on it.
+  add_compile_definitions(CCF_KV_TRACING)
+endif()
+
 add_ccf_static_library(
   ccf_kv
   SRCS
@@ -307,6 +363,9 @@ add_ccf_static_library(
     ${CCF_DIR}/src/kv/untyped_map_diff.cpp
   LINK_LIBS ccf_threading
 )
+if(CCF_KV_TRACING)
+  target_sources(ccf_kv PRIVATE ${CCF_DIR}/src/kv/trace.cpp)
+endif()
 
 # CCF endpoints lib
 add_ccf_static_library(
@@ -347,26 +406,27 @@ add_ccf_static_library(
   LINK_LIBS ccf_threading
 )
 
-find_library(BACKTRACE_LIBRARY backtrace)
-if(NOT BACKTRACE_LIBRARY)
-  message(
-    FATAL_ERROR
-    "libbacktrace (library 'backtrace') is required to build the CCF task "
-    "system (target ccf_tasks). Please install libbacktrace and retry "
-    "configuration."
+if(CCF_STACKTRACE_BACKEND_RESOLVED STREQUAL "STD")
+  target_compile_definitions(ccf_tasks PRIVATE CCF_STACKTRACE_USE_STD=1)
+  target_link_libraries(ccf_tasks PRIVATE ${CCF_STACKTRACE_SUPPORT_LIBRARY})
+else()
+  target_include_directories(ccf_tasks PRIVATE ${BACKTRACE_INCLUDE_DIR})
+  target_link_libraries(
+    ccf_tasks
+    PRIVATE
+      $<BUILD_INTERFACE:${BACKTRACE_LIBRARY}>
+      $<INSTALL_INTERFACE:backtrace>
   )
 endif()
-
-# libbacktrace reads DWARF debug info directly, providing file/line/function
-# resolution in stack traces.
-target_link_libraries(ccf_tasks PRIVATE ${CMAKE_DL_LIBS} ${BACKTRACE_LIBRARY})
+# Static-library private dependencies remain transitive link requirements.
+target_link_libraries(ccf_tasks PRIVATE ${CMAKE_DL_LIBS})
 
 # Common test args for Python scripts starting up CCF networks
 set(
   WORKER_THREADS
-  0
+  1
   CACHE STRING
-  "Number of worker threads to start on each CCF node"
+  "Configured worker_threads value; each CCF node starts one additional worker"
 )
 
 set(
@@ -461,17 +521,12 @@ option(BUILD_TESTS "Build tests" ON)
 option(BUILD_UNIT_TESTS "Build unit tests" ON)
 option(CLIENT_PROTOCOLS_TEST "Test client protocols (TLS, HTTP/2)" OFF)
 
-option(CCF_RAFT_TRACING "Enable tracing of Raft consensus" OFF)
-if(CCF_RAFT_TRACING)
-  add_compile_definitions(CCF_RAFT_TRACING)
-endif()
-
 # Build common library for CCF enclaves
 set(
   CCF_IMPL_SOURCE
-  ${CCF_DIR}/src/enclave/main.cpp
+  ${CCF_DIR}/src/node/env.cpp
   ${CCF_DIR}/src/node/quote.cpp
-  ${CCF_DIR}/src/node/uvm_endorsements.cpp
+  ${CCF_DIR}/src/pal/uvm_endorsements.cpp
   ${CCF_DIR}/src/node/recovery_decision_protocol.cpp
 )
 
@@ -517,12 +572,26 @@ install(
   PATTERN "*.inc"
 )
 
+install(
+  FILES
+    ${TAV_INCLUDE_DIR}/tav/byte_buffer.h
+    ${TAV_INCLUDE_DIR}/tav/byte_buffer.hpp
+    ${TAV_INCLUDE_DIR}/tav/cbor.h
+    ${TAV_INCLUDE_DIR}/tav/cbor.hpp
+    ${TAV_INCLUDE_DIR}/tav/errors.h
+    ${TAV_INCLUDE_DIR}/tav/errors.hpp
+    ${TAV_INCLUDE_DIR}/tav/snp.h
+    ${TAV_INCLUDE_DIR}/tav/utils.h
+  DESTINATION include/3rdparty/tav
+)
+
 # Install all private CCF headers, which may still be needed
 install(
   DIRECTORY src/
   DESTINATION include/ccf/_private
   FILES_MATCHING
   PATTERN "*.h"
+  PATTERN "msgpack/*" EXCLUDE
   PATTERN "*/test*" EXCLUDE
 )
 
@@ -536,6 +605,10 @@ install(
   FILES_MATCHING
   PATTERN "*.py"
   PATTERN "*/__pycache__*" EXCLUDE
+)
+install(
+  FILES ${CCF_DIR}/doc/host_config_schema/host_config.json
+  DESTINATION bin/infra
 )
 
 install(PROGRAMS tests/sandbox/sandbox.sh DESTINATION bin)
@@ -556,7 +629,6 @@ add_subdirectory(${CCF_DIR}/samples)
 add_test_bin(
   verify_uvm_attestation_and_endorsements
   ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/verify_uvm_attestation_and_endorsements.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/host/env.cpp
 )
 target_link_libraries(
   verify_uvm_attestation_and_endorsements
@@ -593,40 +665,88 @@ if(BUILD_TESTS)
   # Unit tests
   if(BUILD_UNIT_TESTS)
     add_test(
+      NAME ccf_app_rust_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env --unset=CARGO_BUILD_TARGET "CARGO_NET_RETRY=10"
+        "CARGO_HTTP_TIMEOUT=60" "CARGO_BUILD_RUSTC=${RUSTC}" ${CARGO} test
+        --manifest-path ${CCF_DIR}/src/rust/ccf-app/Cargo.toml --target-dir
+        ${CMAKE_BINARY_DIR}/cargo/ccf-app-test --locked
+      WORKING_DIRECTORY ${CCF_DIR}/src/rust/ccf-app
+    )
+    add_test_target(ccf_app_rust_test)
+    add_test_label(ccf_app_rust_test unit)
+
+    add_test(
       NAME verify_uvm_attestation_and_endorsements
       COMMAND
         bash
         ${CMAKE_SOURCE_DIR}/tests/run_verify_uvm_attestation_and_endorsements.sh
         $<TARGET_FILE:verify_uvm_attestation_and_endorsements>
     )
-    set_property(
-      TEST verify_uvm_attestation_and_endorsements
-      APPEND
-      PROPERTY LABELS unit
-    )
+    add_test_label(verify_uvm_attestation_and_endorsements unit)
     add_san_test_properties(verify_uvm_attestation_and_endorsements)
 
     add_unit_test(
       snp_ioctl_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/snp_ioctl_test.cpp
+      LABELS snp
     )
-    set_property(TEST snp_ioctl_test APPEND PROPERTY LABELS snp)
-    set_property(TEST snp_ioctl_test APPEND PROPERTY CONFIGURATIONS snp)
+    target_link_libraries(snp_ioctl_test PRIVATE ccf_pal)
 
     add_unit_test(
       snp_attestation_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/snp_attestation_validation.cpp
+      LABELS snp
     )
     target_link_libraries(snp_attestation_test PRIVATE ccf_pal ccfcrypto)
-    set_property(TEST snp_attestation_test APPEND PROPERTY LABELS snp)
-    set_property(TEST snp_attestation_test APPEND PROPERTY CONFIGURATIONS snp)
+
+    add_unit_test(
+      tdx_verdict_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/test/tdx_verdict.cpp
+    )
+    target_link_libraries(tdx_verdict_test PRIVATE ccf_pal)
+
+    add_unit_test(
+      tdx_runtime_measurements_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/tdx_runtime_measurements.cpp
+    )
+    target_link_libraries(tdx_runtime_measurements_test PRIVATE ccf_kv)
+
+    # The sample's collateral has expired, so the test replaces the verification
+    # time by wrapping libtav. Production code cannot set it.
+    add_unit_test(
+      tdx_admission_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/tdx_admission.cpp
+    )
+    target_include_directories(
+      tdx_admission_test
+      PRIVATE ${TAV_DIR}/crates/tav-ffi/include
+    )
+    target_compile_definitions(
+      tdx_admission_test
+      PRIVATE
+        TDX_SAMPLE_DIR="${CCF_DIR}/3rdparty/test/dcap-qvl"
+        GOV_SCHEMA="${CCF_DIR}/doc/schemas/gov/2024-07-01/gov.json"
+        TDX_STATEMENT_DIR="${CCF_DIR}/src/node/test/tdx_transparent_statement"
+    )
+    target_link_libraries(tdx_admission_test PRIVATE ccf uv)
+    target_link_options(
+      tdx_admission_test
+      PRIVATE
+        "LINKER:--wrap=tav_verify_quote"
+        "LINKER:--wrap=tav_verify_quote_with_collateral"
+        "LINKER:--wrap=tav_generate_quote"
+        "LINKER:--wrap=tav_bundle_export_collateral"
+        "LINKER:--wrap=tav_string_free"
+        "LINKER:--wrap=tav_bytes_free"
+    )
 
     add_unit_test(map_test ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/map_test.cpp)
 
     add_unit_test(
       env_test
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/host/test/env.cpp
-      ${CCF_DIR}/src/host/env.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/env.cpp
+      ${CCF_DIR}/src/node/env.cpp
     )
 
     add_unit_test(
@@ -638,6 +758,12 @@ if(BUILD_TESTS)
       parse_json_safe_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/parse_json_safe.cpp
     )
+
+    add_unit_test(
+      public_header_helpers_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/public_header_helpers.cpp
+    )
+    target_link_libraries(public_header_helpers_test PRIVATE http_parser)
 
     add_unit_test(
       state_machine_test
@@ -665,23 +791,45 @@ if(BUILD_TESTS)
       ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/kv_test.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/kv_contention.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/kv_serialisation.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/raw_writer.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/kv_snapshot.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/kv_dynamic_tables.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/kv_trace.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/kv_fuzzer.cpp
     )
     target_link_libraries(
       kv_test
       PRIVATE ${CMAKE_THREAD_LIBS_INIT} http_parser ccf_kv
     )
+    if(CCF_KV_TRACING AND CCF_KV_TRACE_CHECKER)
+      add_test(
+        NAME kv_trace_validation
+        COMMAND
+          python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/kv_trace_validation.py
+          --binary $<TARGET_FILE:kv_test> --checker ${CCF_KV_TRACE_CHECKER}
+          --output ${CMAKE_CURRENT_BINARY_DIR}/kv-traces --seeds
+          ${CCF_KV_FUZZ_SEEDS} --seed-start ${CCF_KV_FUZZ_SEED_START} --timeout
+          ${CCF_KV_TRACE_TIMEOUT}
+      )
+      # The Lean checker is built outside CMake and passed in by path.
+      add_test_target(kv_trace_validation kv_test)
+      add_test_label(kv_trace_validation kv_trace)
+    endif()
+
+    add_unit_test(
+      byte_storage_allocation_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/test/byte_storage_allocation.cpp
+    )
+    target_link_options(
+      byte_storage_allocation_test
+      PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=calloc
+    )
 
     add_unit_test(
       ds_test
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/ring_buffer.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/messaging.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/oversized.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/typed_messages.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/serialized.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/serializer.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/hash.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/byte_vector.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/lru.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/hex.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/ds/test/contiguous_set.cpp
@@ -712,7 +860,7 @@ if(BUILD_TESTS)
       ledger_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/host/test/ledger.cpp
     )
-    target_link_libraries(ledger_test PRIVATE uv)
+    target_link_libraries(ledger_test PRIVATE ccf_tasks)
 
     add_unit_test(
       worker_shutdown_gate_test
@@ -725,30 +873,88 @@ if(BUILD_TESTS)
     )
 
     add_unit_test(
-      rpc_connections_test
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/host/test/rpc_connections.cpp
+      runtime_control_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/host/test/runtime_control.cpp
     )
-    target_link_libraries(rpc_connections_test PRIVATE uv)
+    target_link_libraries(runtime_control_test PRIVATE uv)
 
     add_unit_test(
-      raft_test
+      openssl_server_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/tls/test/openssl_server_test.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/tls/test/traffic_keys_test.cpp
+    )
+    target_link_libraries(openssl_server_test PRIVATE ccf_tasks http_parser uv)
+    target_link_options(
+      openssl_server_test
+      PRIVATE
+        "LINKER:--wrap=uv_async_send"
+        "LINKER:--wrap=uv_poll_start"
+        "LINKER:--wrap=uv_getaddrinfo"
+        "LINKER:--wrap=uv_freeaddrinfo"
+        "LINKER:--wrap=socket"
+        "LINKER:--wrap=SSL_do_handshake"
+        "LINKER:--wrap=SSL_shutdown"
+    )
+    add_unit_test(
+      node_connections_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/host/test/node_connections.cpp
+    )
+    target_link_libraries(node_connections_test PRIVATE ccf_tasks uv)
+
+    add_unit_test(
+      node_tls_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/node_tls.cpp
+    )
+    target_link_libraries(node_tls_test PRIVATE ccf_tasks uv)
+
+    add_unit_test(
+      tcp_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/host/test/tcp_test.cpp
+    )
+    target_link_libraries(tcp_test PRIVATE uv)
+
+    add_unit_test(
+      cft_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/main.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/view_history.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/committable_suffix.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/view_straddling_rollback.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/view_straddling_history.cpp
     )
-    target_link_libraries(raft_test PRIVATE ccfcrypto ccf_tasks)
+    target_link_libraries(cft_test PRIVATE ccfcrypto ccf_kv ccf_tasks)
 
     add_unit_test(
-      raft_enclave_test
+      tracing_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/tracing/test/fluentd.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/tracing/test/events.cpp
+    )
+    target_link_options(
+      tracing_test
+      PRIVATE
+        "LINKER:--wrap=send"
+        "LINKER:--wrap=connect"
+        "LINKER:--wrap=close"
+        "LINKER:--wrap=_Znwm"
+    )
+    set_tests_properties(tracing_test PROPERTIES TIMEOUT 30)
+
+    add_unit_test(
+      cft_enclave_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/enclave.cpp
     )
-    target_include_directories(raft_enclave_test PRIVATE ${CCFCRYPTO_INC})
-    target_link_libraries(raft_enclave_test PRIVATE ccfcrypto)
+    target_include_directories(cft_enclave_test PRIVATE ${CCFCRYPTO_INC})
+    target_link_libraries(cft_enclave_test PRIVATE ccfcrypto)
 
     add_unit_test(
       crypto_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/test/crypto.cpp
     )
+    if(TEST_MLDSA)
+      target_sources(
+        crypto_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/test/mldsa.cpp
+      )
+    endif()
     target_include_directories(crypto_test PRIVATE ${CCFCRYPTO_INC})
     target_link_libraries(crypto_test PRIVATE ccfcrypto)
 
@@ -762,10 +968,21 @@ if(BUILD_TESTS)
     if(FUZZING)
       add_fuzz_test(
         cbor_fuzz_test
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/cbor.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/test/cbor_fuzz.cpp
       )
-      target_link_libraries(cbor_fuzz_test PRIVATE evercbor)
+      target_link_libraries(cbor_fuzz_test PRIVATE ccfcrypto)
+    endif()
+
+    add_unit_test(
+      msgpack_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/msgpack/test/msgpack_unit.cpp
+    )
+
+    if(FUZZING)
+      add_fuzz_test(
+        msgpack_fuzz_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/msgpack/test/msgpack_fuzz.cpp
+      )
     endif()
 
     add_unit_test(
@@ -808,7 +1025,11 @@ if(BUILD_TESTS)
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/node_client.cpp
     )
 
-    add_unit_test(js_test ${CMAKE_CURRENT_SOURCE_DIR}/src/js/test/js.cpp)
+    add_unit_test(
+      js_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/js/test/js.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/uvm_endorsements.cpp
+    )
     target_link_libraries(
       js_test
       PRIVATE ccf_js ccf_kv ccf_endpoints ccfcrypto http_parser
@@ -826,7 +1047,7 @@ if(BUILD_TESTS)
     add_unit_test(
       endorsements_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/endorsements.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/uvm_endorsements.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/pal/uvm_endorsements.cpp
     )
     set_property(
       TEST endorsements_test
@@ -835,7 +1056,6 @@ if(BUILD_TESTS)
         ENVIRONMENT
           "TEST_ENDORSEMENTS_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/uvm_endorsements"
     )
-    target_link_libraries(endorsements_test PRIVATE evercbor)
 
     add_unit_test(
       historical_queries_test
@@ -849,6 +1069,12 @@ if(BUILD_TESTS)
       PRIVATE http_parser ccf_kv ccf_endpoints ccf_tasks
     )
     add_unit_test(
+      open_service_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/open_service.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/local_sealing.cpp
+    )
+    target_link_libraries(open_service_test PRIVATE ccf_kv)
+    add_unit_test(
       network_identity_subsystem_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/network_identity_subsystem.cpp
     )
@@ -861,6 +1087,7 @@ if(BUILD_TESTS)
       node_inbound_message_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/node_inbound_message.cpp
     )
+    target_link_libraries(node_inbound_message_test PRIVATE ccf_tasks)
 
     add_unit_test(
       indexing_test
@@ -889,8 +1116,10 @@ if(BUILD_TESTS)
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/node_info_json.cpp
     )
 
-    add_unit_test(tls_test ${CMAKE_CURRENT_SOURCE_DIR}/src/tls/test/main.cpp)
-    target_link_libraries(tls_test PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+    add_unit_test(
+      identity_types_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/identity_types.cpp
+    )
 
     add_unit_test(
       base64_test
@@ -904,15 +1133,6 @@ if(BUILD_TESTS)
     )
     target_link_libraries(cose_test PRIVATE ${CMAKE_THREAD_LIBS_INIT} ccfcrypto)
 
-    add_unit_test(
-      cose_ffi_test
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/cose/test/cose_ffi_test.cpp
-    )
-    target_link_libraries(
-      cose_ffi_test
-      PRIVATE ${CMAKE_THREAD_LIBS_INIT} ccfcrypto
-    )
-
     add_unit_test(pem_test ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/test/pem.cpp)
     target_link_libraries(pem_test PRIVATE ${CMAKE_THREAD_LIBS_INIT})
 
@@ -922,17 +1142,32 @@ if(BUILD_TESTS)
     )
     target_link_libraries(kp_cert_test PRIVATE ${CMAKE_THREAD_LIBS_INIT})
 
+    if(TEST_MLDSA)
+      add_test_bin(
+        pqtest
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/test/pqtest.cpp
+      )
+      target_link_libraries(pqtest PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+    endif()
+
     add_unit_test(
       channels_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/channels.cpp
     )
-    target_link_libraries(channels_test PRIVATE)
+    target_link_libraries(channels_test PRIVATE ccf_tasks)
 
     add_unit_test(
       http_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/http/test/http_test.cpp
     )
     target_link_libraries(http_test PRIVATE http_parser)
+
+    if(FUZZING)
+      add_fuzz_test(
+        http_accept_fuzz_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/http/test/http_accept_fuzz.cpp
+      )
+    endif()
 
     add_unit_test(
       http_etag_test
@@ -943,7 +1178,7 @@ if(BUILD_TESTS)
       frontend_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/rpc/test/frontend_test.cpp
       ${CCF_DIR}/src/node/quote.cpp
-      ${CCF_DIR}/src/node/uvm_endorsements.cpp
+      ${CCF_DIR}/src/pal/uvm_endorsements.cpp
       ${CCF_DIR}/src/node/recovery_decision_protocol.cpp
       DETECT_DEADLOCKS
     )
@@ -978,6 +1213,24 @@ if(BUILD_TESTS)
     target_link_libraries(jwt_auth_test PRIVATE ccf_endpoints)
 
     add_unit_test(
+      jwt_key_auto_refresh_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/jwt_key_auto_refresh.cpp
+    )
+    target_link_libraries(
+      jwt_key_auto_refresh_test
+      PRIVATE http_parser ccf_endpoints ccf_kv ccf_tasks curl uv
+    )
+
+    add_unit_test(
+      retry_on_compacted_version_conflict_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/node/test/retry_on_compacted_version_conflict.cpp
+    )
+    target_link_libraries(
+      retry_on_compacted_version_conflict_test
+      PRIVATE ccf_kv
+    )
+
+    add_unit_test(
       tx_status_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/rpc/test/tx_status_test.cpp
     )
@@ -986,7 +1239,7 @@ if(BUILD_TESTS)
       node_frontend_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/rpc/test/node_frontend_test.cpp
       ${CCF_DIR}/src/node/quote.cpp
-      ${CCF_DIR}/src/node/uvm_endorsements.cpp
+      ${CCF_DIR}/src/pal/uvm_endorsements.cpp
       ${CCF_DIR}/src/node/recovery_decision_protocol.cpp
     )
     target_link_libraries(
@@ -1006,7 +1259,7 @@ if(BUILD_TESTS)
     add_unit_test(
       internal_tables_access_test
       ${CMAKE_CURRENT_SOURCE_DIR}/src/node/rpc/test/internal_tables_access_test.cpp
-      ${CCF_DIR}/src/node/uvm_endorsements.cpp
+      ${CCF_DIR}/src/pal/uvm_endorsements.cpp
     )
     target_link_libraries(internal_tables_access_test PRIVATE ccfcrypto ccf_kv)
 
@@ -1023,34 +1276,94 @@ if(BUILD_TESTS)
       PRIVATE ${CMAKE_THREAD_LIBS_INIT} ccfcrypto
     )
 
-    # Raft driver and scenario test
-    add_executable(
-      raft_driver
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/driver.cpp
-    )
-    add_warning_checks(raft_driver)
-    enable_coverage(raft_driver)
-    target_link_libraries(raft_driver PRIVATE ccfcrypto ccf_tasks)
-    target_include_directories(raft_driver PRIVATE src/aft)
+    # Consensus driver and scenario test. The scenarios are Lean programs,
+    # which lake compiles to a static library defining main. The driver binds
+    # the commands they call, so it can only be built with Lean installed.
+    set(CFT_SCENARIOS_DIR ${CMAKE_SOURCE_DIR}/tests/cft_scenarios)
+    find_program(LAKE lake HINTS $ENV{HOME}/.elan/bin)
+    if(LAKE)
+      execute_process(
+        COMMAND ${LAKE} env printenv LEAN_SYSROOT
+        WORKING_DIRECTORY ${CFT_SCENARIOS_DIR}
+        OUTPUT_VARIABLE LEAN_SYSROOT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+      )
+      set_property(
+        DIRECTORY
+        APPEND
+        PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/lean/lean-toolchain
+      )
+
+      # lake tracks the scenario sources itself, so always run it
+      set(
+        CFT_SCENARIOS_LIBRARY
+        ${CFT_SCENARIOS_DIR}/.lake/build/lib/libcft_Scenarios.a
+      )
+      add_custom_target(
+        cft_scenarios
+        COMMAND ${LAKE} build Scenarios:static
+        WORKING_DIRECTORY ${CFT_SCENARIOS_DIR}
+        BYPRODUCTS ${CFT_SCENARIOS_LIBRARY}
+        COMMENT "Building consensus scenarios"
+        VERBATIM
+      )
+
+      add_executable(
+        cft_driver
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/consensus/aft/test/driver.cpp
+      )
+      add_dependencies(cft_driver cft_scenarios)
+      add_san(cft_driver)
+      add_warning_checks(cft_driver)
+      enable_coverage(cft_driver)
+      # The Lean runtime exports its own unwinder. Unless libgcc_s precedes
+      # it, the C++ exceptions thrown by the driver terminate the process.
+      target_link_libraries(
+        cft_driver
+        PRIVATE
+          ${CFT_SCENARIOS_LIBRARY}
+          ccfcrypto
+          ccf_tasks
+          gcc_s
+          ${LEAN_SYSROOT}/lib/lean/libleanshared.so
+      )
+      target_include_directories(cft_driver PRIVATE src/consensus/aft)
+      target_include_directories(
+        cft_driver
+        SYSTEM
+        PRIVATE ${LEAN_SYSROOT}/include
+      )
+    else()
+      message(
+        WARNING
+        "lake not found: cft_driver will not be built, and cft_scenario_test is disabled. Install Lean (https://lean-lang.org/install/) to enable them."
+      )
+    endif()
 
     add_test(
-      NAME raft_scenario_test
+      NAME cft_scenario_test
       COMMAND
-        ${PYTHON} ${CMAKE_SOURCE_DIR}/tests/raft_scenarios_runner.py
-        ./raft_driver ${CMAKE_SOURCE_DIR}/tests/raft_scenarios/
+        ${PYTHON} ${CMAKE_SOURCE_DIR}/tests/cft_scenarios_runner.py ./cft_driver
+        ${CFT_SCENARIOS_DIR}/Scenarios/
     )
-    set_property(TEST raft_scenario_test PROPERTY LABELS raft_scenario)
-    set_property(TEST raft_scenario_test APPEND PROPERTY LABELS bucket_c)
+    if(LAKE)
+      add_test_target(cft_scenario_test cft_driver)
+    else()
+      add_test_target(cft_scenario_test)
+      set_tests_properties(cft_scenario_test PROPERTIES DISABLED TRUE)
+    endif()
+    add_test_label(cft_scenario_test cft_scenario bucket_c)
 
     if(COVERAGE)
-      # The scenario runner spawns raft_driver once per scenario file; give
+      # The scenario runner spawns cft_driver once per scenario file; give
       # each process a uniquely-named .profraw (by PID) in the build directory
       # so scripts/coverage.sh discovers them and the scenarios contribute to
       # the aggregated coverage report.
       set_property(
-        TEST raft_scenario_test
+        TEST cft_scenario_test
         APPEND
-        PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=raft_scenario-%p.profraw"
+        PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=cft_scenario-%p.profraw"
       )
     endif()
 
@@ -1058,19 +1371,39 @@ if(BUILD_TESTS)
       NAME csr_test
       COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/tests/certs.py ./kp_cert_test
     )
-    set_property(TEST csr_test APPEND PROPERTY LABELS unit_test)
+    add_test_target(csr_test kp_cert_test)
+    add_test_label(csr_test unit)
+
+    if(TEST_MLDSA)
+      add_test(
+        NAME pq_tls_test
+        COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/tests/pqtest.py ./pqtest
+      )
+      add_test_target(pq_tls_test pqtest)
+      add_test_label(pq_tls_test unit)
+    endif()
 
     add_test(
       NAME versionifier_test
       COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/python/src/ccf/_versionifier.py
     )
-    set_property(TEST versionifier_test APPEND PROPERTY LABELS bucket_c)
+    add_test_target(versionifier_test)
+    add_test_label(versionifier_test bucket_c)
 
     add_test(
       NAME github_version_lts_test
       COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/tests/infra/github.py
     )
-    set_property(TEST github_version_lts_test APPEND PROPERTY LABELS bucket_c)
+    add_test_target(github_version_lts_test)
+    add_test_label(github_version_lts_test bucket_c)
+
+    add_test(
+      NAME lts_compatibility_report_test
+      COMMAND
+        ${PYTHON} ${CMAKE_SOURCE_DIR}/tests/lts_compatibility_report_test.py
+    )
+    add_test_target(lts_compatibility_report_test)
+    add_test_label(lts_compatibility_report_test unit)
   endif()
 
   if(NOT TSAN)
@@ -1078,7 +1411,7 @@ if(BUILD_TESTS)
     add_picobench(map_bench SRCS src/ds/test/map_bench.cpp)
     add_picobench(logger_bench SRCS src/ds/test/logger_bench.cpp)
     add_picobench(json_bench SRCS src/ds/test/json_bench.cpp)
-    add_picobench(ring_buffer_bench SRCS src/ds/test/ring_buffer_bench.cpp)
+    add_picobench(msgpack_bench SRCS src/msgpack/test/msgpack_bench.cpp)
     add_picobench(ledger_bench SRCS src/host/test/ledger_bench.cpp)
     add_picobench(crypto_bench SRCS src/crypto/test/bench.cpp LINK_LIBS)
     add_picobench(cose_bench SRCS src/crypto/test/cose_bench.cpp LINK_LIBS)
@@ -1095,6 +1428,11 @@ if(BUILD_TESTS)
       http_bench
       SRCS src/http/test/http_bench.cpp
       LINK_LIBS http_parser
+    )
+    add_picobench(
+      js_interpreter_bench
+      SRCS src/js/test/interpreter_bench.cpp
+      LINK_LIBS ccf_js ccf_kv ccf_endpoints http_parser
     )
 
     add_picobench(
@@ -1115,9 +1453,28 @@ if(BUILD_TESTS)
   endif()
 
   add_e2e_test(
+    NAME n2n_tls_test
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/n2n_tls.py
+    BUCKET bucket_a
+    BUILD_DEPENDS logging
+  )
+
+  add_e2e_test(
+    NAME n2n_transport_bridge_test
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/n2n_transport_bridge.py
+    BUCKET bucket_a
+    BUILD_DEPENDS logging
+  )
+
+  add_e2e_test(
     NAME recovery_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/recovery.py
     BUCKET bucket_b
+    BUILD_DEPENDS
+      logging
+      logging_cose_only
+      logging_cose_only_allow_join_dual
+      js_generic
     ADDITIONAL_ARGS
       ${ADDITIONAL_RECOVERY_ARGS}
       --constitution
@@ -1128,6 +1485,7 @@ if(BUILD_TESTS)
     NAME recovery_stale_snapshot_join_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/identity_recovery_snapshot.py
     BUCKET bucket_b
+    BUILD_DEPENDS logging
     ADDITIONAL_ARGS --regex ^recovery_stale_snapshot_join$
   )
 
@@ -1135,6 +1493,7 @@ if(BUILD_TESTS)
     NAME recovery_intermediate_snapshot_join_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/identity_recovery_snapshot.py
     BUCKET bucket_b
+    BUILD_DEPENDS logging
     ADDITIONAL_ARGS --regex ^recovery_intermediate_snapshot_join$
   )
 
@@ -1142,12 +1501,14 @@ if(BUILD_TESTS)
     NAME recovery_snapshot_endorsements_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/recovery_snapshot_endorsements.py
     BUCKET bucket_b
+    BUILD_DEPENDS logging
   )
 
   add_e2e_test(
     NAME recovery_test_suite
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_suite.py
     LABEL suite
+    BUILD_DEPENDS logging
     ADDITIONAL_ARGS
       --test-duration
       300
@@ -1163,6 +1524,7 @@ if(BUILD_TESTS)
     NAME reconfiguration_test_suite
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_suite.py
     LABEL suite
+    BUILD_DEPENDS logging
     ADDITIONAL_ARGS
       --test-duration
       300
@@ -1177,6 +1539,7 @@ if(BUILD_TESTS)
       NAME regression_test_suite
       PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_suite.py
       LABEL suite
+      BUILD_DEPENDS logging
       ADDITIONAL_ARGS --test-duration 300 --test-suite regression_5236
     )
   endif()
@@ -1185,6 +1548,7 @@ if(BUILD_TESTS)
     NAME full_test_suite
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_suite.py
     LABEL suite
+    BUILD_DEPENDS logging js_generic
     ADDITIONAL_ARGS
       --ledger-recovery-timeout
       20
@@ -1197,16 +1561,10 @@ if(BUILD_TESTS)
   )
 
   add_e2e_test(
-    NAME commit_latency
-    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/commit_latency.py
-    LABEL perf
-    CONFIGURATIONS perf
-  )
-
-  add_e2e_test(
     NAME js_batched_stress_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_batched.py
     BUCKET bucket_c
+    BUILD_DEPENDS js_generic
     ADDITIONAL_ARGS
       --js-app-bundle
       ${CMAKE_SOURCE_DIR}/src/apps/batched
@@ -1219,6 +1577,7 @@ if(BUILD_TESTS)
     NAME modules_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/js-modules/modules.py
     BUCKET bucket_c
+    BUILD_DEPENDS js_generic
     ADDITIONAL_ARGS
       --package
       js_generic
@@ -1233,6 +1592,7 @@ if(BUILD_TESTS)
     PYTHON_SCRIPT
       ${CMAKE_SOURCE_DIR}/tests/js-custom-authorization/custom_authorization.py
     BUCKET bucket_c
+    BUILD_DEPENDS js_generic
     ADDITIONAL_ARGS
       --package
       js_generic
@@ -1259,6 +1619,7 @@ if(BUILD_TESTS)
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/governance.py
     CONSTITUTION ${CONSTITUTION_ARGS}
     BUCKET bucket_c
+    BUILD_DEPENDS logging js_generic
     DETECT_DEADLOCKS
     ADDITIONAL_ARGS
       --initial-operator-count
@@ -1271,6 +1632,7 @@ if(BUILD_TESTS)
     NAME code_update_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/code_update.py
     BUCKET bucket_c
+    BUILD_DEPENDS logging js_generic
     ADDITIONAL_ARGS
       --js-app-bundle
       ${CMAKE_SOURCE_DIR}/samples/apps/logging/js
@@ -1283,8 +1645,8 @@ if(BUILD_TESTS)
       OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/testssl/testssl.sh
       COMMAND
         rm -rf ${CMAKE_CURRENT_BINARY_DIR}/testssl && git clone --depth 1
-        --branch v3.2rc4 --single-branch -c advice.detachedHead=false
-        https://github.com/drwetter/testssl.sh
+        --branch v3.2.5 --single-branch -c advice.detachedHead=false
+        https://github.com/testssl/testssl.sh
         ${CMAKE_CURRENT_BINARY_DIR}/testssl
     )
     add_custom_target(
@@ -1298,8 +1660,57 @@ if(BUILD_TESTS)
     NAME e2e_logging
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_logging.py
     BUCKET bucket_c
+    BUILD_DEPENDS logging logging_cose_only programmability js_generic
     DETECT_DEADLOCKS
+    TSAN_SUPPRESSIONS ${CCF_DIR}/tsan_e2e_logging_suppressions
     ADDITIONAL_ARGS --js-app-bundle ${CMAKE_SOURCE_DIR}/samples/apps/logging/js
+  )
+
+  add_e2e_test(
+    NAME sandbox_test
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/start_network.py
+    BUCKET bucket_c
+    BUILD_DEPENDS js_generic
+    ADDITIONAL_ARGS
+      --use-defaults-from-host-config
+      --package
+      js_generic
+      --js-app-bundle
+      ${CMAKE_SOURCE_DIR}/samples/apps/logging/js
+      --node
+      local://127.0.0.1:0
+      --auto-shutdown
+  )
+
+  find_program(FLUENTD_EXECUTABLE fluentd)
+  set(FLUENTD_TEST_ARGS)
+  if(FLUENTD_EXECUTABLE)
+    list(APPEND FLUENTD_TEST_ARGS --fluentd ${FLUENTD_EXECUTABLE})
+  endif()
+  add_e2e_test(
+    NAME cft_trace_e2e
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/cft_trace_e2e.py
+    BUCKET bucket_c
+    BUILD_DEPENDS logging
+    # Tests exact sink configurations, including none
+    NO_TRACE_CAPTURE
+    ADDITIONAL_ARGS --package samples/apps/logging/logging ${FLUENTD_TEST_ARGS}
+  )
+
+  add_e2e_test(
+    NAME e2e_forwarding_smoke
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/forwarding.py
+    BUCKET bucket_c
+    BUILD_DEPENDS logging
+    ADDITIONAL_ARGS --package samples/apps/logging/logging
+  )
+
+  add_e2e_test(
+    NAME e2e_basic_rust
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/basic_rust.py
+    BUCKET bucket_c
+    BUILD_DEPENDS basic_rust
+    ADDITIONAL_ARGS --package samples/apps/basic_rust/basic_rust
   )
 
   set(
@@ -1322,6 +1733,7 @@ if(BUILD_TESTS)
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/programmability.py
     LABEL snp
     BUCKET bucket_c
+    BUILD_DEPENDS programmability logging js_generic
   )
 
   # This test uses large requests (so too slow for SAN)
@@ -1330,6 +1742,7 @@ if(BUILD_TESTS)
       NAME e2e_limits
       PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/limits.py
       BUCKET bucket_c
+      BUILD_DEPENDS logging
     )
   endif()
 
@@ -1337,13 +1750,15 @@ if(BUILD_TESTS)
     NAME e2e_redirects
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/redirects.py
     BUCKET bucket_c
+    BUILD_DEPENDS logging js_generic
     ADDITIONAL_ARGS --js-app-bundle ${CMAKE_SOURCE_DIR}/samples/apps/logging/js
   )
 
   add_e2e_test(
     NAME e2e_logging_http2
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_logging.py
-    BUCKET bucket_c
+    BUCKET bucket_b
+    BUILD_DEPENDS logging logging_cose_only programmability js_generic
     ADDITIONAL_ARGS
       --js-app-bundle
       ${CMAKE_SOURCE_DIR}/samples/apps/logging/js
@@ -1354,8 +1769,10 @@ if(BUILD_TESTS)
     NAME partitions
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/partitions_test.py
     LABEL partitions
+    BUILD_DEPENDS logging
     DETECT_DEADLOCKS
     CONFIGURATIONS partitions
+    ADDITIONAL_ARGS --node-to-node-tls
   )
 
   set_property(
@@ -1368,12 +1785,14 @@ if(BUILD_TESTS)
     NAME tls_stress_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/connections.py
     BUCKET bucket_c
+    BUILD_DEPENDS logging
   )
 
   add_e2e_test(
     NAME tls_groups_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/tls_groups.py
     BUCKET bucket_a
+    BUILD_DEPENDS logging
   )
 
   if(CLIENT_PROTOCOLS_TEST)
@@ -1382,6 +1801,7 @@ if(BUILD_TESTS)
       PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/client_protocols.py
       LABEL protocolstest
       BUCKET bucket_c
+      BUILD_DEPENDS logging testssl
     )
   endif()
 
@@ -1389,6 +1809,11 @@ if(BUILD_TESTS)
     NAME schema_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/schema.py
     BUCKET bucket_b
+    BUILD_DEPENDS
+      logging
+      logging_cose_only
+      logging_cose_only_allow_join_dual
+      nobuiltins
     ADDITIONAL_ARGS
       --constitution
       ${CMAKE_SOURCE_DIR}/samples/constitutions/virtual/virtual_attestation_actions.js
@@ -1407,6 +1832,7 @@ if(BUILD_TESTS)
     NAME snp_platform_tests
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/amd_snp.py
     LABEL snp
+    BUILD_DEPENDS logging
     CONFIGURATIONS snp
   )
 
@@ -1421,8 +1847,12 @@ if(BUILD_TESTS)
       PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/lts_compatibility.py
       LABEL e2e
       BUCKET bucket_a
+      BUILD_DEPENDS js_generic
+      # Released nodes do not support the trace capture sink
+      NO_TRACE_CAPTURE
       ADDITIONAL_ARGS
         ${LTS_TEST_ARGS}
+        --node-to-node-tls
         --constitution
         ${CMAKE_SOURCE_DIR}/samples/constitutions/virtual/virtual_attestation_actions.js
     )
@@ -1431,11 +1861,12 @@ if(BUILD_TESTS)
       APPEND
       PROPERTY ENVIRONMENT "LTS_COMPAT_GOV_CLIENT=1"
     )
-    set_property(
-      TEST lts_compatibility
-      APPEND
-      PROPERTY LABELS lts_compatibility
-    )
+    add_test_label(lts_compatibility lts_compatibility)
+    if(LONG_TESTS)
+      # Full ledger and snapshot recovery across releases exceeds the default
+      # e2e timeout, particularly in coverage builds.
+      set_tests_properties(lts_compatibility PROPERTIES TIMEOUT 900)
+    endif()
   endif()
 
   if(LONG_TESTS)
@@ -1447,6 +1878,7 @@ if(BUILD_TESTS)
     NAME nodes_test
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/nodes.py
     BUCKET bucket_b
+    BUILD_DEPENDS logging
     ADDITIONAL_ARGS ${RECONFIG_TEST_ARGS} ${ROTATION_TEST_ARGS}
   )
 
@@ -1457,11 +1889,12 @@ if(BUILD_TESTS)
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/logging_cert_locust.py
     LABEL perf
     CONFIGURATIONS perf
+    BUILD_DEPENDS logging
     ADDITIONAL_ARGS
       --package
       "samples/apps/logging/logging"
       --perf-label
-      "Logging Certificate Blocking Locust"
+      "Logging Certificate Blocking"
       --snapshot-tx-interval
       10000
       --users
@@ -1476,18 +1909,6 @@ if(BUILD_TESTS)
       20
   )
 
-  add_piccolo_test(
-    NAME pi_basic
-    PYTHON_SCRIPT ${CMAKE_CURRENT_LIST_DIR}/tests/infra/basicperf.py
-    CLIENT_BIN ./submit
-    PERF_LABEL "Basic"
-    ADDITIONAL_ARGS
-      --package
-      "samples/apps/basic/basic"
-      --client-def
-      "1,write,3000000,primary"
-  )
-
   # JavaScript write workload driven by locust so that the number of
   # concurrent clients can be varied.
   add_e2e_test(
@@ -1495,11 +1916,14 @@ if(BUILD_TESTS)
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/basicperf_locust.py
     LABEL perf
     CONFIGURATIONS perf
+    BUILD_DEPENDS js_generic
     ADDITIONAL_ARGS
       --js-app-bundle
       ${CMAKE_SOURCE_DIR}/samples/apps/basic/js
       --perf-label
-      "Basic JS Locust"
+      "Basic JS"
+      --endpoint
+      "/records/{key}"
       --snapshot-tx-interval
       10000
       --users
@@ -1510,7 +1934,6 @@ if(BUILD_TESTS)
       10
       --measure-time-s
       20
-      # Match the signing interval used by the old Piccolo benchmark.
       --sig-ms-intervals
       100
   )
@@ -1523,14 +1946,13 @@ if(BUILD_TESTS)
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/basicperf_locust.py
     LABEL perf
     CONFIGURATIONS perf
+    BUILD_DEPENDS basic
     ADDITIONAL_ARGS
       --package
       "samples/apps/basic/basic"
       --perf-label
-      "Basic Blocking Locust"
-      # add_piccolo_test passes this for every piccolo perf test, but
-      # add_e2e_test does not, and the default is 10. Without it this
-      # benchmark snapshots every 10 transactions and measures the disk.
+      "Basic Blocking"
+      # Keep snapshot disk activity out of the measurement.
       --snapshot-tx-interval
       10000
       --users
@@ -1549,6 +1971,38 @@ if(BUILD_TESTS)
       100
   )
 
+  add_e2e_test(
+    NAME fluentd
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/basicperf_locust.py
+    LABEL perf
+    CONFIGURATIONS perf
+    BUILD_DEPENDS basic
+    ADDITIONAL_ARGS
+      --package
+      "samples/apps/basic/basic"
+      --perf-label
+      "FluentD"
+      --snapshot-tx-interval
+      10000
+      --users
+      320
+      --spawn-rate
+      320
+      --locust-processes
+      10
+      --measure-time-s
+      20
+      --sig-ms-intervals
+      20
+  )
+  if(BUILD_END_TO_END_TESTS)
+    set_property(
+      TEST fluentd
+      APPEND
+      PROPERTY ENVIRONMENT "CCF_BENCHMARK_FLUENTD=1"
+    )
+  endif()
+
   # JWT-authenticated blocking logging workload, driven by locust so that the
   # number of concurrent clients can be varied.
   add_e2e_test(
@@ -1556,11 +2010,12 @@ if(BUILD_TESTS)
     PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/logging_jwt_locust.py
     LABEL perf
     CONFIGURATIONS perf
+    BUILD_DEPENDS logging
     ADDITIONAL_ARGS
       --package
       "samples/apps/logging/logging"
       --perf-label
-      "Logging JWT Blocking Locust"
+      "Logging JWT Blocking"
       --snapshot-tx-interval
       10000
       --users
@@ -1575,16 +2030,38 @@ if(BUILD_TESTS)
       20
   )
 
+  # Historical range query benchmark driven by locust against a backup.
   add_e2e_test(
-    NAME historical_query_perf_test
-    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/historical_query_perf.py
+    NAME historical_query_locust
+    PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/historical_query_locust.py
     LABEL perf
     CONFIGURATIONS perf
+    BUILD_DEPENDS logging
+    ADDITIONAL_ARGS
+      --package
+      "samples/apps/logging/logging"
+      --perf-label
+      "Historical Queries"
+      --snapshot-tx-interval
+      10000
+      --entry-count
+      30000
+      --users
+      3
+      --spawn-rate
+      3
+      --locust-processes
+      3
+      --measure-time-s
+      20
+      --sig-ms-intervals
+      1000
   )
 
   add_test_bin(
     curl_test
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/http/test/curl_test.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/http_client/test/curl_header_test.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/http_client/test/curl_test.cpp
   )
   target_link_libraries(curl_test PRIVATE curl uv http_parser)
 
@@ -1593,18 +2070,21 @@ if(BUILD_TESTS)
       NAME e2e_curl
       PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/e2e_curl.py
       BUCKET bucket_c
+      BUILD_DEPENDS curl_test
     )
 
     add_e2e_test(
       NAME historical_query_cache_test
       PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/historical_query_cache.py
       BUCKET bucket_c
+      BUILD_DEPENDS logging
     )
 
     add_e2e_test(
       NAME consistency_trace_validation
       PYTHON_SCRIPT ${CMAKE_SOURCE_DIR}/tests/consistency_trace_validation.py
       BUCKET bucket_c
+      BUILD_DEPENDS js_generic
     )
   endif()
 
@@ -1643,9 +2123,3 @@ install(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/cpack_versions_pin.cmake
   DESTINATION ${CMAKE_INSTALL_PREFIX}/cmake
 )
-
-# Perf tool executable (requires Arrow/Parquet, not compatible with GLIBCXX_DEBUG)
-if(NOT GLIBCXX_DEBUG)
-  include(${CCF_DIR}/tests/perf-system/submitter/CMakeLists.txt)
-  add_hardening(submit)
-endif()

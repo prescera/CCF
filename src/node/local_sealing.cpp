@@ -17,10 +17,10 @@
 #include "ccf/service/node_info.h"
 #include "ds/ccf_assert.h"
 #include "ds/internal_logger.h"
+#include "node/internal_tables_access.h"
 #include "node/ledger_secret.h"
 #include "node/ledger_secrets.h"
 #include "node/share_manager.h"
-#include "service/internal_tables_access.h"
 #include "service/tables/local_sealing.h"
 
 #include <algorithm>
@@ -186,10 +186,14 @@ namespace ccf::sealing
     switch (sealed_recovery_key.version)
     {
       case DerivedSealingKeyAlgorithm::SNP_v1:
+      {
         derived_key = derive_snp_sealing_key(sealed_recovery_key.tcb_version);
         break;
+      }
       default:
+      {
         throw std::logic_error("Unknown derived sealing key algorithm");
+      }
     }
 
     auto recovery_key_pair =

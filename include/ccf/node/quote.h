@@ -25,7 +25,8 @@ namespace ccf
     FailedInvalidQuotedPublicKey,
     FailedUVMEndorsementsNotFound,
     FailedInvalidCPUID,
-    FailedInvalidTcbVersion
+    FailedInvalidTcbVersion,
+    FailedNoTcbPolicy
   };
 
   class AttestationProvider
@@ -48,8 +49,15 @@ namespace ccf
     /// configuration identity does not fit, which includes Intel TDX.
     static std::optional<HostData> get_host_data(const QuoteInfo& quote_info);
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    [[deprecated("Use get_snp_attestation_report")]]
     static std::optional<pal::snp::Attestation> get_snp_attestation(
       const QuoteInfo& quote_info);
+#pragma GCC diagnostic pop
+
+    static std::optional<pal::snp::AttestationReport>
+    get_snp_attestation_report(const QuoteInfo& quote_info);
 
     static QuoteVerificationResult verify_quote_against_store(
       ccf::kv::ReadOnlyTx& tx,
@@ -60,6 +68,7 @@ namespace ccf
       std::shared_ptr<NetworkIdentitySubsystemInterface>
         network_identity_subsystem = nullptr);
   };
+
   QuoteVerificationResult verify_tcb_version_against_store(
     ccf::kv::ReadOnlyTx& tx, const QuoteInfo& quote_info);
 

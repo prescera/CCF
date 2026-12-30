@@ -5,6 +5,8 @@
 #include "ccf/ds/json.h"
 #include "ccf/service/map.h"
 
+#include <fmt/format.h>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,9 @@ namespace ccf
   // floor recorded here, each node's own configuration would decide how current
   // it has to be, which is the operator deciding their own admission criteria.
   //
+  // A TDX node can only join if there is an entry for its platform or a default
+  // entry, so governance must set one before the first join.
+  //
   // The SEV-SNP counterpart is SnpTcbVersionMap. It is keyed by CPUID because
   // AMD's TCB is a per-product version tuple; Intel's is a per-FMSPC evaluation
   // number plus a status, so the shape differs.
@@ -36,15 +41,44 @@ namespace ccf
     // OutOfDate should be a recorded decision, not a fallback.
     std::vector<std::string> accepted_tcb_statuses = {};
 
-    // The collateral channel a joining node must have been appraised against,
-    // "standard" or "early". The same quote can be UpToDate on one and
-    // OutOfDate on the other, so leaving this to each node would let a node
-    // pick the channel that flatters it.
+    // The collateral channel a joining node must declare, "standard" or
+    // "early". This is informational. Intel's signed collateral does not say
+    // which channel it was published on, so a node can declare either one. It
+    // catches a node configured for the wrong channel. To require recent
+    // collateral, set minimum_tcb_evaluation_data_number, which is signed.
     std::string tcb_channel = "standard";
 
     bool operator==(const TdxTcbPolicy&) const = default;
   };
-  DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(TdxTcbPolicy);
+
+  // Reading a number into 32 bits wraps around: 4294967317 would become 21.
+  inline void check_minimum_tcb_evaluation_data_number(const nlohmann::json& j)
+  {
+    constexpr auto name = "minimum_tcb_evaluation_data_number";
+    const auto it = j.find(name);
+    if (
+      it != j.end() &&
+      (!it->is_number_integer() || it->get<int64_t>() < 0 ||
+       it->get<int64_t>() > std::numeric_limits<uint32_t>::max()))
+    {
+      throw ccf::JsonParseError(fmt::format(
+        "{} is {}, which is not an integer from 0 to {}",
+        name,
+        it->dump(),
+        std::numeric_limits<uint32_t>::max()));
+    }
+  }
+
+  DECLARE_JSON_TYPE_IMPL(
+    TdxTcbPolicy,
+    ,
+    to_json_optional_fields(j, t),
+    check_minimum_tcb_evaluation_data_number(j),
+    from_json_optional_fields(j, t),
+    ,
+    fill_json_schema_optional_fields(j, t),
+    ,
+    add_schema_components_optional_fields(doc, j, t));
   DECLARE_JSON_REQUIRED_FIELDS(TdxTcbPolicy);
   DECLARE_JSON_OPTIONAL_FIELDS(
     TdxTcbPolicy,

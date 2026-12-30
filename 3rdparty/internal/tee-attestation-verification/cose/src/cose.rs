@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::cbor::{serialize_array, CborSlice, CborValue};
+use cbor::CborValue;
 #[cfg(async_crypto)]
 use crypto::AsyncCryptoBackend;
 #[cfg(sync_crypto)]
@@ -46,7 +46,7 @@ pub const COSE_ALG_PS384: i64 = -38;
 pub const COSE_ALG_PS512: i64 = -39;
 
 /// Return the COSE_Sign1 array from a tagged or untagged COSE_Sign1 document.
-pub fn cose_sign1(document: &CborValue) -> Result<&CborValue, String> {
+pub fn cose_sign1<'a, 'b>(document: &'a CborValue<'b>) -> Result<&'a CborValue<'b>, String> {
     // RFC 9052, Section 4.2: COSE_Sign1 may be encoded as CBOR tag 18
     // wrapping the underlying COSE_Sign1 array or a raw array
     match document {
@@ -74,9 +74,9 @@ pub fn cose_sign1(document: &CborValue) -> Result<&CborValue, String> {
 /// ECDSA algorithm identifiers are from RFC 9053. RSA-PSS algorithm
 /// identifiers are from RFC 8230. All are registered in the IANA COSE
 /// Algorithms registry:
-/// - RFC 9053: https://www.rfc-editor.org/rfc/rfc9053.html
-/// - RFC 8230, Section 2: https://www.rfc-editor.org/rfc/rfc8230.html#section-2
-/// - IANA: https://www.iana.org/assignments/cose/cose.xhtml#algorithms
+/// - RFC 9053: <https://www.rfc-editor.org/rfc/rfc9053.html>
+/// - RFC 8230, Section 2: <https://www.rfc-editor.org/rfc/rfc8230.html#section-2>
+/// - IANA: <https://www.iana.org/assignments/cose/cose.xhtml#algorithms>
 ///
 /// RSA keys are compatible across the RSA-PSS hash variants; the COSE
 /// signature algorithm controls the digest and salt length used for
@@ -126,12 +126,15 @@ pub fn cose_alg_for_signature_key_algorithm(
 /// To-be-signed (TBS).
 /// https://www.rfc-editor.org/rfc/rfc9052.html#section-4.4.
 fn sig_structure(phdr: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
-    serialize_array(&[
-        CborSlice::TextStr(SIG_STRUCTURE1_CONTEXT),
-        CborSlice::ByteStr(phdr),
-        CborSlice::ByteStr(&[]),
-        CborSlice::ByteStr(payload),
+    // Borrowed payloads, so building the array copies nothing. The TBS bytes
+    // must be deterministic because they are what gets signed.
+    CborValue::Array(vec![
+        CborValue::text(SIG_STRUCTURE1_CONTEXT),
+        CborValue::bytes(phdr),
+        CborValue::bytes(&[][..]),
+        CborValue::bytes(payload),
     ])
+    .to_bytes_det()
 }
 
 /// Verify a COSE_Sign1 signature with the active synchronous crypto backend.
@@ -151,7 +154,7 @@ fn sig_structure(phdr: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
 /// contains an `alg`, it must match `algorithm`; if it omits `alg`, the caller's
 /// algorithm context is used. Unsupported algorithms, key/algorithm mismatches,
 /// malformed signatures, and failed signature verification are returned as
-/// errors.
+/// errors. Input sizes are unchecked: bound untrusted input before calling.
 #[cfg(sync_crypto)]
 pub fn cose_verify1(
     key: &<crypto::Crypto as CryptoBackend>::Key,
@@ -173,7 +176,7 @@ pub fn cose_verify1(
 
 /// Verify a COSE_Sign1 signature with the active asynchronous crypto backend.
 ///
-/// This is the async equivalent of [`cose_verify1`]. Use it with backends such
+/// This is the async equivalent of `cose_verify1`. Use it with backends such
 /// as WebCrypto, where signature verification is asynchronous.
 #[cfg(async_crypto)]
 pub async fn cose_verify1_async(
@@ -215,7 +218,7 @@ fn protected_header_alg(phdr: &[u8]) -> Result<Option<i64>, String> {
         return Ok(None);
     }
 
-    let protected = CborValue::from_bytes(phdr)?;
+    let protected = CborValue::parse_nondet(phdr)?;
     for (key, value) in protected.iter_map()? {
         if key == &CborValue::Int(COSE_HEADER_ALG) {
             return match value {
@@ -253,17 +256,20 @@ fn signature_from_cose_bytes(
             <crypto::Signature as SignatureBackend>::from_bytes(sig, algorithm)
                 .map_err(|e| e.to_string())
         }
-        _ => Err(format!("Unsupported signature type {:?}", algorithm).into()),
+        _ => Err(format!("Unsupported signature type {:?}", algorithm)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(sync_crypto)]
     use crypto::KeyBackend;
 
+    #[cfg(sync_crypto)]
     const PAYLOAD: &[u8] = b"verification-only COSE vector";
 
+    #[cfg(sync_crypto)]
     const P256_SPKI: &[u8] = &[
         48, 89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 3,
         66, 0, 4, 201, 171, 117, 35, 159, 13, 22, 69, 184, 252, 18, 119, 177, 246, 18, 133, 248,
@@ -271,7 +277,9 @@ mod tests {
         106, 253, 83, 32, 139, 158, 31, 51, 72, 167, 32, 114, 51, 92, 109, 60, 158, 23, 216, 2, 11,
         126, 11, 242, 186, 211, 205,
     ];
+    #[cfg(sync_crypto)]
     const P256_PHDR: &[u8] = &[161, 1, 38];
+    #[cfg(sync_crypto)]
     const P256_SIG: &[u8] = &[
         90, 37, 149, 163, 211, 129, 174, 167, 177, 116, 232, 19, 137, 13, 86, 18, 47, 248, 221,
         245, 81, 132, 222, 25, 6, 230, 131, 70, 41, 27, 154, 74, 57, 92, 210, 184, 112, 104, 224,
@@ -279,6 +287,7 @@ mod tests {
         233, 88, 189, 169, 103, 151,
     ];
 
+    #[cfg(sync_crypto)]
     const RSA_PSS_SPKI: &[u8] = &[
         48, 130, 1, 34, 48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0, 3, 130, 1, 15, 0,
         48, 130, 1, 10, 2, 130, 1, 1, 0, 175, 27, 158, 101, 168, 58, 209, 97, 4, 179, 2, 172, 30,
@@ -296,7 +305,9 @@ mod tests {
         39, 151, 236, 217, 183, 36, 127, 133, 46, 223, 36, 67, 243, 223, 28, 140, 48, 12, 181, 139,
         149, 2, 123, 87, 198, 151, 2, 3, 1, 0, 1,
     ];
+    #[cfg(sync_crypto)]
     const RSA_PSS_PHDR: &[u8] = &[161, 1, 56, 36];
+    #[cfg(sync_crypto)]
     const RSA_PSS_SIG: &[u8] = &[
         120, 140, 34, 185, 178, 240, 162, 3, 67, 154, 48, 48, 123, 75, 49, 28, 172, 121, 157, 121,
         60, 52, 179, 5, 70, 143, 108, 198, 170, 32, 22, 182, 48, 38, 77, 207, 86, 34, 184, 15, 147,
@@ -317,10 +328,10 @@ mod tests {
     #[test]
     fn cose_sign1_accepts_tagged_and_untagged_sign1_arrays() {
         let sign1 = CborValue::Array(vec![
-            CborValue::ByteString(vec![]),
+            CborValue::bytes(vec![]),
             CborValue::Map(vec![]),
-            CborValue::ByteString(vec![]),
-            CborValue::ByteString(vec![]),
+            CborValue::bytes(vec![]),
+            CborValue::bytes(vec![]),
         ]);
         let tagged = CborValue::Tagged {
             tag: 18,
@@ -350,12 +361,12 @@ mod tests {
     #[test]
     fn cose_sign1_requires_four_fields() {
         let valid = CborValue::Array(vec![
-            CborValue::ByteString(vec![]),
+            CborValue::bytes(vec![]),
             CborValue::Map(vec![]),
-            CborValue::ByteString(vec![]),
-            CborValue::ByteString(vec![]),
+            CborValue::bytes(vec![]),
+            CborValue::bytes(vec![]),
         ]);
-        let invalid = CborValue::Array(vec![CborValue::ByteString(vec![])]);
+        let invalid = CborValue::Array(vec![CborValue::bytes(vec![])]);
 
         cose_sign1(&valid).unwrap();
         assert_eq!(
@@ -364,6 +375,7 @@ mod tests {
         );
     }
 
+    #[cfg(sync_crypto)]
     fn key(
         spki: &[u8],
         algorithm: SignatureKeyAlgorithm,
@@ -503,6 +515,27 @@ mod tests {
         assert_eq!(
             cose_verify1(&key, algorithm, P256_PHDR, b"", &[0u8; 3]).unwrap_err(),
             "Expected 64 byte ECDSA signature, got 3"
+        );
+    }
+
+    #[test]
+    #[cfg(sync_crypto)]
+    fn cose_verify1_decodes_a_large_protected_header() {
+        let algorithm = SignatureKeyAlgorithm::Ec(EcSignatureKeyAlgorithm::P256);
+        let key = key(P256_SPKI, algorithm);
+
+        // `{1: -7, "pad": h'00...'}` in `LEN` bytes.
+        const LEN: usize = (1 << 20) + 1;
+        let mut phdr = vec![0xa2, 0x01, 0x26, 0x63, b'p', b'a', b'd', 0x5a];
+        phdr.extend_from_slice(&((LEN - 12) as u32).to_be_bytes());
+        phdr.resize(LEN, 0);
+
+        // The header is decoded whatever its size, so verification reaches
+        // the signature, which was made over a different header.
+        let err = cose_verify1(&key, algorithm, &phdr, PAYLOAD, P256_SIG).unwrap_err();
+        assert!(
+            err.contains("signature verification failed"),
+            "unexpected error: {err}"
         );
     }
 }

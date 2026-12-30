@@ -1,4 +1,6 @@
 bucket_a:
+  n2n_tls_test
+  n2n_transport_bridge_test
   tls_groups_test
   lts_compatibility
 
@@ -7,11 +9,12 @@ bucket_b:
   recovery_stale_snapshot_join_test
   recovery_intermediate_snapshot_join_test
   recovery_snapshot_endorsements_test
+  e2e_logging_http2
   schema_test
   nodes_test
 
 bucket_c:
-  raft_scenario_test
+  cft_scenario_test
   versionifier_test
   github_version_lts_test
   js_batched_stress_test
@@ -20,17 +23,20 @@ bucket_c:
   governance_test
   code_update_test
   e2e_logging
+  sandbox_test
+  cft_trace_e2e
+  e2e_forwarding_smoke
+  e2e_basic_rust
   programmability_and_jwt
   e2e_limits
   e2e_redirects
-  e2e_logging_http2
   tls_stress_test
 
 no_bucket:
   map_bench
   logger_bench
   json_bench
-  ring_buffer_bench
+  msgpack_bench
   ledger_bench
   crypto_bench
   cose_bench
@@ -39,6 +45,7 @@ no_bucket:
   merkle_bench
   hash_bench
   http_bench
+  js_interpreter_bench
   task_bench
   recovery_test_suite
   reconfiguration_test_suite

@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 License.
 #pragma once
 
+#include "ccf/reconfiguration_type.h"
 #include "ccf/service/node_info_network.h"
-#include "ccf/service/reconfiguration_type.h"
 #include "ds/internal_logger.h"
 #include "service/tables/config.h"
 #include "service/tables/signatures.h"
@@ -16,12 +16,14 @@ namespace ccf
   {
     std::string hostname;
     std::string port;
+    std::optional<std::string> tls_address;
   };
 
   class ConfigurationChangeHook : public ccf::kv::ConsensusHook
   {
     ccf::kv::Version version;
     std::map<NodeId, std::optional<NodeAddr>> cfg_delta;
+    std::vector<NodeId> retired_committed;
 
   public:
     ConfigurationChangeHook(ccf::kv::Version version_, const Nodes::Write& w) :
@@ -45,6 +47,10 @@ namespace ccf
         }
 
         const auto& ni = opt_ni.value();
+        if (ni.retired_committed)
+        {
+          retired_committed.push_back(node_id);
+        }
         const auto [host, port] =
           split_net_address(ni.node_to_node_interface.published_address);
         switch (ni.status)
@@ -57,7 +63,15 @@ namespace ccf
           }
           case NodeStatus::TRUSTED:
           {
-            cfg_delta.try_emplace(node_id, NodeAddr{host, port});
+            cfg_delta.try_emplace(
+              node_id,
+              NodeAddr{
+                host,
+                port,
+                ni.node_to_node_tls_interface ?
+                  std::make_optional(
+                    ni.node_to_node_tls_interface->published_address) :
+                  std::nullopt});
             break;
           }
           case NodeStatus::RETIRED:
@@ -76,8 +90,16 @@ namespace ccf
       }
     }
 
+    // Called under the consensus lock when the write is replicated or applied,
+    // and without it when installing a snapshot or recovering a public ledger.
+    // Traces retired_committed nodes before any add_configuration.
     void call(ccf::kv::ConfigurableConsensus* consensus) override
     {
+      if (!retired_committed.empty())
+      {
+        consensus->trace_retired_committed_tx(version, retired_committed);
+      }
+
       auto configuration = consensus->get_latest_configuration_unsafe();
       bool configuration_changed = false;
       for (const auto& [node_id, opt_ni] : cfg_delta)
@@ -85,7 +107,9 @@ namespace ccf
         if (opt_ni.has_value())
         {
           configuration_changed |=
-            configuration.try_emplace(node_id, opt_ni->hostname, opt_ni->port)
+            configuration
+              .try_emplace(
+                node_id, opt_ni->hostname, opt_ni->port, opt_ni->tls_address)
               .second;
         }
         else

@@ -1,19 +1,22 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the Apache 2.0 License.
 import base64
+import copy
 import functools
 import hashlib
 import http
+import itertools
 import json
 import os
 import pprint
 import random
 import re
+import shutil
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from enum import Enum, IntEnum, auto
 from typing import ClassVar
 
@@ -26,12 +29,13 @@ from loguru import logger as LOG
 import infra.consortium
 import infra.crypto
 import infra.e2e_args
+import infra.fluentd
 import infra.member
 import infra.node
 import infra.openapi
 import infra.path
 import infra.proc
-import infra.service_load
+import infra.remote
 from infra.clients import CCFConnectionException, CCFIOException, flush_info
 from infra.consortium import slurp_file
 from infra.node import CCFVersion
@@ -44,6 +48,10 @@ JOIN_TIMEOUT = 40
 DEFAULT_TIMEOUT_MULTIPLIER = 15
 
 COMMON_FOLDER = "common"
+
+_cleared_trace_folders = set()
+# More than any test network configures.
+TRACE_MAX_NODES = 256
 
 
 class NodeRole(Enum):
@@ -169,7 +177,13 @@ def log_errors(
     try:
         with open(err_path, "r", errors="replace", encoding="utf-8") as lines:
             fatal_error_lines = [
-                line for line in lines if not line.startswith("[ perf record:")
+                line
+                for line in lines
+                if not line.startswith("[ perf record:")
+                and not (
+                    ignore_error_patterns is not None
+                    and any(pattern in line for pattern in ignore_error_patterns)
+                )
             ]
             if fatal_error_lines:
                 LOG.error(f"Contents of {err_path}:\n{''.join(fatal_error_lines)}")
@@ -192,7 +206,9 @@ class Network:
         "log_format_json",
         "constitution",
         "join_timer_s",
+        "pending_node_timeout",
         "worker_threads",
+        "observability",
         "ledger_chunk_bytes",
         "ledger_max_transaction_bytes",
         "subject_alt_names",
@@ -221,6 +237,9 @@ class Network:
         "historical_cache_soft_limit",
         "tick_ms",
         "max_msg_size_bytes",
+        "ledger_max_read_bytes",
+        "ledger_max_pending_append_bytes",
+        "node_to_node_max_message_bytes",
         "snp_security_policy_file",
         "snp_uvm_endorsements_file",
         "snp_endorsements_file",
@@ -285,6 +304,10 @@ class Network:
         self.ignoring_shutdown_errors = False
         self.ignore_error_patterns = []
         self.nodes = []
+        # With --capture-trace, records the trace events of every node
+        # configured until stop_all_nodes.
+        self.trace = None
+        self.trace_recovery = False
         self.status = ServiceStatus.CLOSED
         self.binary_dir = binary_dir
         self.library_dir = library_dir
@@ -353,6 +376,66 @@ class Network:
         node.openapi_validator = self.openapi_validator
         self.nodes.append(node)
         return node
+
+    def _add_trace_sink(self, node, args, node_args, recovery=False):
+        """With --capture-trace, add a sink for this network's trace
+        collector, which records events of every tag, to the node's
+        observability configuration, unless the network recovers a service,
+        which consensus trace replay does not model."""
+        self.trace_recovery |= recovery
+        if not args.capture_trace or self.trace_recovery:
+            return
+        if node.version is not None:
+            raise ValueError(
+                f"--capture-trace does not support node {node.local_node_id} "
+                f"with explicit version {node.version}"
+            )
+        if self.trace is None:
+            folder = os.path.join(args.workspace, f"{args.label}_trace")
+            # Remove an earlier run's captures, once per test process.
+            if folder not in _cleared_trace_folders:
+                _cleared_trace_folders.add(folder)
+                shutil.rmtree(folder, ignore_errors=True)
+            os.makedirs(folder, exist_ok=True)
+            self.trace = ExitStack()
+            # Networks that share a label each get a capture.
+            for index in itertools.count():
+                self.trace_path = os.path.join(folder, f"{index}.msgpack")
+                try:
+                    output = self.trace.enter_context(
+                        open(self.trace_path, "xb")  # noqa: SIM115
+                    )
+                    break
+                except FileExistsError:
+                    pass
+
+            # IPv6-only networks must not have IPv4 addresses in node configs.
+            collector = infra.fluentd.Collector(
+                TRACE_MAX_NODES,
+                host="::1" if self.ipv6 else "127.0.0.1",
+                frame_callback=output.write,
+            )
+            self.trace_endpoint = self.trace.enter_context(collector).endpoint
+        # Copied, as args are shared between nodes and networks.
+        observability = copy.deepcopy(node_args.get("observability")) or {}
+        observability.setdefault("fluentd", []).append(
+            {**self.trace_endpoint, "tag-prefix-allow-list": [""]}
+        )
+        node_args["observability"] = observability
+
+    def _finish_trace(self):
+        """Stop recording trace events, if started, and keep the capture
+        unless the collector failed."""
+        trace, self.trace = self.trace, None
+        if trace is None:
+            return
+        try:
+            trace.close()
+        except Exception as error:
+            os.remove(self.trace_path)
+            LOG.info(f"Discarded trace capture: {error}")
+        else:
+            LOG.info(f"Trace capture in {self.trace_path}")
 
     def _setup_node(
         self,
@@ -497,6 +580,7 @@ class Network:
         for i, node in enumerate(self.nodes):
             forwarded_args_with_overrides = forwarded_args.copy()
             forwarded_args_with_overrides.update(self.per_node_args_override.get(i, {}))
+            self._add_trace_sink(node, args, forwarded_args_with_overrides, recovery)
             try:
                 if i == 0:
                     if not recovery:
@@ -560,6 +644,27 @@ class Network:
         primary, _ = self.find_primary(
             timeout=args.ledger_recovery_timeout if recovery else 10
         )
+        pq_cert = self.get_pq_service_certificate(primary)
+        for node in self.nodes:
+            # Each node's output file resolves within its own root directory
+            assert not os.path.isabs(
+                node.remote.pq_service_cert_file
+            ), node.remote.pq_service_cert_file
+            if (
+                node.remote.start_type
+                in {infra.remote.StartType.start, infra.remote.StartType.recover}
+                and pq_cert is not None
+            ):
+                node.remote.get_pq_service_certificate_file(self.common_dir)
+                with open(self.pq_cert_path, encoding="utf-8") as f:
+                    assert f.read() == pq_cert, "Startup ML-DSA certificate mismatch"
+            else:
+                pq_cert_path = os.path.join(
+                    node.remote.remote.root, node.remote.pq_service_cert_file
+                )
+                assert not os.path.exists(
+                    pq_cert_path
+                ), f"Unexpected ML-DSA certificate output: {pq_cert_path}"
         return primary
 
     def _setup_common_folder(self, constitution):
@@ -882,6 +987,9 @@ class Network:
 
             forwarded_args_with_overrides = forwarded_args.copy()
             forwarded_args_with_overrides.update(self.per_node_args_override.get(i, {}))
+            self._add_trace_sink(
+                node, args, forwarded_args_with_overrides, recovery=True
+            )
             try:
                 node_kwargs = {
                     "lib_name": args.package,
@@ -1306,71 +1414,76 @@ class Network:
         skip_verify_chunking=None,
         **kwargs,
     ):
-        skip_verify_chunking = skip_verify_chunking or self.skip_verify_chunking
-        if not skip_verification and self.txs is not None:
-            LOG.info("Verifying that all committed txs can be read before shutdown")
-            log_capture = []
-            try:
-                self.txs.verify(network=self, log_capture=log_capture)
-                # verify_range walks the historical query subsystem across
-                # the full ledger, which is prohibitively slow under
-                # _GLIBCXX_DEBUG (debug-mode containers). Skip it in that
-                # case; the same coverage is exercised by Release CI.
-                if not os.getenv("CCF_GLIBCXX_DEBUG"):
-                    self.txs.verify_range(log_capture=log_capture)
-            except:
-                flush_info(log_capture, None)
-                raise
-            else:
-                if verbose_verification:
+        try:
+            skip_verify_chunking = skip_verify_chunking or self.skip_verify_chunking
+            if not skip_verification and self.txs is not None:
+                LOG.info("Verifying that all committed txs can be read before shutdown")
+                log_capture = []
+                try:
+                    self.txs.verify(network=self, log_capture=log_capture)
+                    # verify_range walks the historical query subsystem across
+                    # the full ledger, which is prohibitively slow under
+                    # _GLIBCXX_DEBUG (debug-mode containers). Skip it in that
+                    # case; the same coverage is exercised by Release CI.
+                    if not os.getenv("CCF_GLIBCXX_DEBUG"):
+                        self.txs.verify_range(log_capture=log_capture)
+                except:
                     flush_info(log_capture, None)
+                    raise
+                else:
+                    if verbose_verification:
+                        flush_info(log_capture, None)
 
-        if self.common_dir is not None:
-            self.openapi_validator.report(
-                os.path.join(self.common_dir, "openapi_coverage.json"),
-                os.path.join(self.args.workspace, "openapi_coverage.json"),
-            )
-
-        fatal_error_found = False
-
-        if len(self.ignore_error_patterns) > 0:
-            LOG.warning("Ignoring error patterns on shutdown:")
-            for pattern in self.ignore_error_patterns:
-                LOG.warning(f"  {pattern}")
-
-        node_errors = {}
-        for node in self.nodes:
-            node.stop()
-            out_path, err_path = node.get_logs()
-            if out_path is not None and err_path is not None:
-                _, fatal_errors = log_errors(
-                    out_path, err_path, ignore_error_patterns=self.ignore_error_patterns
-                )
-            else:
-                fatal_errors = []
-            node_errors[node.local_node_id] = fatal_errors
-            if fatal_errors:
-                fatal_error_found = True
-
-        LOG.info("All nodes stopped")
-        if check_file_invariants:
-            self.ledger_files_invariant(**kwargs)
-            self.snapshot_files_invariants(**kwargs)
-
-        if not skip_verify_chunking:
-            LOG.info("Verifying ledger chunk flags before shutdown")
-            self.check_ledger_files_chunk_flags()
-
-        if fatal_error_found:
-            if self.ignoring_shutdown_errors:
-                LOG.warning("Ignoring shutdown errors")
-            else:
-                raise NetworkShutdownError(
-                    "Fatal error found during node shutdown", node_errors
+            if self.common_dir is not None:
+                self.openapi_validator.report(
+                    os.path.join(self.common_dir, "openapi_coverage.json"),
+                    os.path.join(self.args.workspace, "openapi_coverage.json"),
                 )
 
-        if self.partitioner is not None:
-            self.partitioner.cleanup()
+            fatal_error_found = False
+
+            if len(self.ignore_error_patterns) > 0:
+                LOG.warning("Ignoring error patterns on shutdown:")
+                for pattern in self.ignore_error_patterns:
+                    LOG.warning(f"  {pattern}")
+
+            node_errors = {}
+            for node in self.nodes:
+                node.stop()
+                out_path, err_path = node.get_logs()
+                if out_path is not None and err_path is not None:
+                    _, fatal_errors = log_errors(
+                        out_path,
+                        err_path,
+                        ignore_error_patterns=self.ignore_error_patterns,
+                    )
+                else:
+                    fatal_errors = []
+                node_errors[node.local_node_id] = fatal_errors
+                if fatal_errors:
+                    fatal_error_found = True
+
+            LOG.info("All nodes stopped")
+            if check_file_invariants:
+                self.ledger_files_invariant(**kwargs)
+                self.snapshot_files_invariants(**kwargs)
+
+            if not skip_verify_chunking:
+                LOG.info("Verifying ledger chunk flags before shutdown")
+                self.check_ledger_files_chunk_flags()
+
+            if fatal_error_found:
+                if self.ignoring_shutdown_errors:
+                    LOG.warning("Ignoring shutdown errors")
+                else:
+                    raise NetworkShutdownError(
+                        "Fatal error found during node shutdown", node_errors
+                    )
+
+            if self.partitioner is not None:
+                self.partitioner.cleanup()
+        finally:
+            self._finish_trace()
 
     def setup_join_node(
         self,
@@ -1385,6 +1498,7 @@ class Network:
             for arg in infra.network.Network.node_args_to_forward
         }
         forwarded_args.update(kwargs)
+        self._add_trace_sink(node, args, forwarded_args)
         self._setup_node(node, lib_name, args, target_node, **forwarded_args)
 
     def run_join_node(
@@ -1490,7 +1604,7 @@ class Network:
         primary, _ = self.find_primary()
         try:
             if self.status is ServiceStatus.OPEN:
-                valid_from = valid_from or datetime.now(timezone.utc)
+                valid_from = valid_from or datetime.now(UTC)
                 # Note: Timeout is function of the ledger size here since
                 # the commit of the trust_node proposal may rely on the new node
                 # catching up (e.g. adding 1 node to a 1-node network).
@@ -1520,6 +1634,26 @@ class Network:
         if not no_wait:
             self.wait_for_all_nodes_to_commit(primary=primary)
 
+    @staticmethod
+    def _is_retryable_node_removal_response(response):
+        """Retry uncommitted retirement and primary-routing failures by error code."""
+        if response.status_code not in (
+            http.HTTPStatus.BAD_REQUEST,
+            http.HTTPStatus.SERVICE_UNAVAILABLE,
+        ):
+            return False
+        try:
+            error = response.body.json()["error"]
+            return (
+                response.status_code == http.HTTPStatus.BAD_REQUEST
+                and error["code"] == "NodeNotRetiredCommitted"
+            ) or (
+                response.status_code == http.HTTPStatus.SERVICE_UNAVAILABLE
+                and error["code"] in ("InternalError", "PrimaryNotFound")
+            )
+        except (ValueError, KeyError, TypeError):
+            return False
+
     def retire_node(self, remote_node, node_to_retire, timeout=10):
         pending = self.consortium.retire_node(
             remote_node, node_to_retire, timeout=timeout
@@ -1538,8 +1672,21 @@ class Network:
                             r = c.delete(
                                 f"/node/network/nodes/{node_to_retire.node_id}"
                             )
-                            check_commit(r)
-                            break
+                            if self._is_retryable_node_removal_response(r):
+                                LOG.warning(f"Retrying node removal after {r}")
+                                try:
+                                    remote_node, _ = self.find_primary(
+                                        timeout=max(0, end_time - time.time())
+                                    )
+                                except PrimaryNotFound:
+                                    pass
+                            else:
+                                if not 200 <= r.status_code < 300:
+                                    raise RuntimeError(
+                                        f"Failed to remove node {node_to_retire.node_id}: {r}"
+                                    )
+                                check_commit(r)
+                                break
                         else:
                             r = c.get(
                                 f"/node/network/nodes/{node_to_retire.node_id}"
@@ -1605,6 +1752,7 @@ class Network:
             },
             "consensus_type": "CFT",
             "startup_seqno": 0,
+            "mldsa_supported": True,
             "quote_info": {
                 "format": own_quote["format"],
                 "quote": forged_quote_b64,
@@ -1643,13 +1791,13 @@ class Network:
         primary, _ = self.find_primary()
         try:
             if self.status is ServiceStatus.OPEN:
-                valid_from = valid_from or datetime.now(timezone.utc)
+                valid_from = valid_from or datetime.now(UTC)
                 # Note: Timeout is function of the ledger size here since
                 # the commit of the trust_node proposal may rely on the new node
                 # catching up (e.g. adding 1 node to a 1-node network).
                 if statistics is not None:
                     statistics["node_replacement_governance_start"] = datetime.now(
-                        timezone.utc
+                        UTC
                     ).isoformat()
                 self.consortium.replace_node(
                     primary,
@@ -1661,7 +1809,7 @@ class Network:
                 )
                 if statistics is not None:
                     statistics["node_replacement_governance_committed"] = datetime.now(
-                        timezone.utc
+                        UTC
                     ).isoformat()
         except (ValueError, TimeoutError):
             LOG.error(
@@ -1680,8 +1828,21 @@ class Network:
                     if node_to_retire.node_id in {n["node_id"] for n in r["nodes"]}:
                         check_commit = infra.checker.Checker(c)
                         r = c.delete(f"/node/network/nodes/{node_to_retire.node_id}")
-                        check_commit(r)
-                        break
+                        if self._is_retryable_node_removal_response(r):
+                            LOG.warning(f"Retrying node removal after {r}")
+                            try:
+                                primary, _ = self.find_primary(
+                                    timeout=max(0, end_time - time.time())
+                                )
+                            except PrimaryNotFound:
+                                pass
+                        else:
+                            if not 200 <= r.status_code < 300:
+                                raise RuntimeError(
+                                    f"Failed to remove node {node_to_retire.node_id}: {r}"
+                                )
+                            check_commit(r)
+                            break
                     else:
                         r = c.get(
                             f"/node/network/nodes/{node_to_retire.node_id}"
@@ -1692,9 +1853,7 @@ class Network:
         else:
             raise TimeoutError(f"Timed out waiting for node to become removed: {r}")
         if statistics is not None:
-            statistics["old_node_removal_committed"] = datetime.now(
-                timezone.utc
-            ).isoformat()
+            statistics["old_node_removal_committed"] = datetime.now(UTC).isoformat()
         self.nodes.remove(node_to_retire)
 
     def create_user(self, local_user_id, curve, record=True):
@@ -1796,12 +1955,13 @@ class Network:
         end_time = time.time() + timeout
         logs = []
         while time.time() < end_time:
-            # As an operator, query a well-known /app endpoint to find out
-            # if the app has been opened to users
+            # /node/ready/app reports whether this node's application frontend
+            # is open, including for applications that don't install the
+            # built-in /app endpoints
             with node.client() as c:
                 logs = []
-                r = c.get("/app/commit", log_capture=logs)
-                if r.status_code != http.HTTPStatus.NOT_FOUND.value:
+                r = c.get("/node/ready/app", log_capture=logs)
+                if r.status_code == http.HTTPStatus.NO_CONTENT.value:
                     flush_info(logs, None)
                     return
                 time.sleep(0.1)
@@ -2029,7 +2189,7 @@ class Network:
             time.sleep(0.5)
         if not success:
             raise TimeoutError(
-                f'Node {node_id} is not in expected state: {node_status or "absent"})'
+                f'Node {node_id} is not in expected state: {node_status or "absent"}'
             )
 
     def wait_for_all_nodes_to_be_trusted(self, remote_node, timeout=3):
@@ -2163,6 +2323,111 @@ class Network:
         )
         return primary
 
+    def wait_for_stability(
+        self, nodes=None, timeout_multiplier=DEFAULT_TIMEOUT_MULTIPLIER, min_view=None
+    ):
+        """Wait for primary/backup connectivity and leadership for two election timeouts.
+
+        All selected nodes must agree on the primary and view, with matching
+        leader/follower roles and recent ACKs from every selected backup. Any
+        unhealthy observation or leadership change restarts the stability window.
+        This is a readiness check, not a guarantee against future elections.
+        """
+        nodes = self.get_joined_nodes() if nodes is None else nodes
+        nodes_by_id = {node.node_id: node for node in nodes}
+        if not nodes_by_id:
+            raise ValueError("Cannot wait for stability without any joined nodes")
+
+        # ACK timers reset on election, so one healthy snapshot is not enough.
+        stable_duration = 2 * self.election_duration
+        timeout = self.observed_election_duration * timeout_multiplier
+        if timeout <= 0:
+            raise ValueError("Stability timeout must be positive")
+        LOG.info(
+            f"Waiting up to {timeout}s for {stable_duration}s of stable leadership "
+            f"and ACKs from every backup among {len(nodes_by_id)} nodes"
+        )
+
+        start_time = time.monotonic()
+        end_time = start_time + timeout
+        stable_since = None
+        stable_primary_view = None
+        details = {}
+        logs = []
+        while time.monotonic() < end_time:
+            details = {}
+            logs = []
+            for node_id, node in nodes_by_id.items():
+                remaining = end_time - time.monotonic()
+                if remaining <= 0:
+                    break
+                request_timeout = min(1, remaining)
+                try:
+                    with node.client(connection_timeout=request_timeout) as c:
+                        r = c.get(
+                            "/node/consensus",
+                            timeout=request_timeout,
+                            log_capture=logs,
+                        )
+                        assert r.status_code == http.HTTPStatus.OK, r
+                        details[node_id] = r.body.json()["details"]
+                except (CCFConnectionException, TimeoutError) as e:
+                    LOG.debug(f"Could not query consensus on {node_id}: {e}")
+                    break
+
+            primary_views = {
+                (d["primary_id"], d["current_view"]) for d in details.values()
+            }
+            primary_view = (
+                next(iter(primary_views)) if len(primary_views) == 1 else None
+            )
+            primary_id = primary_view[0] if primary_view is not None else None
+            healthy = (
+                len(details) == len(nodes_by_id)
+                and primary_id in details
+                and (min_view is None or primary_view[1] >= min_view)
+                and all(
+                    d["leadership_state"]
+                    == ("Leader" if node_id == primary_id else "Follower")
+                    for node_id, d in details.items()
+                )
+            )
+            if healthy:
+                acks = details[primary_id]["acks"]
+                healthy = all(
+                    node_id in acks
+                    and acks[node_id]["seqno"] > 0
+                    and acks[node_id]["last_received_ms"]
+                    < self.election_duration * 1000
+                    for node_id in nodes_by_id
+                    if node_id != primary_id
+                )
+
+            now = time.monotonic()
+            if now >= end_time:
+                break
+            if not healthy:
+                stable_since = None
+                stable_primary_view = None
+            elif primary_view != stable_primary_view:
+                stable_since = now
+                stable_primary_view = primary_view
+            elif now - stable_since >= stable_duration:
+                primary = nodes_by_id[primary_id]
+                LOG.info(
+                    f"Network stable after {now - start_time:.2f}s: primary "
+                    f"{primary.local_node_id} in view {primary_view[1]}"
+                )
+                return primary
+            time.sleep(min(0.1, max(0, end_time - now)))
+
+        flush_info(logs)
+        raise TimeoutError(
+            f"Network did not remain stable for {stable_duration}s within {timeout}s. "
+            f"Missing responses from: {sorted(nodes_by_id.keys() - details.keys())}. "
+            f"Last consensus details: {pprint.pformat(details)}"
+        )
+
     def get_committed_snapshots(
         self,
         node=None,
@@ -2271,35 +2536,30 @@ class Network:
             node=primary,
             timeout=timeout,
         )
-        if self._supports_operator_feature(primary, "LedgerChunkRead"):
-            with primary.get_ledger_chunk_from_api(seqno, timeout=timeout) as ledger:
-                return ledger.get_transaction(seqno).get_public_domain().get_tables()
-
-        return primary.get_ledger_public_tables_at(seqno)
+        with primary.get_ledger_chunk_from_api(seqno, timeout=timeout) as ledger:
+            return ledger.get_transaction(seqno).get_public_domain().get_tables()
 
     def get_latest_ledger_public_state(self, timeout=5):
         primary, _ = self.find_primary()
-        with primary.client() as nc:
-            resp = nc.get("/node/commit")
-            body = resp.body.json()
-            tx_id = TxID.from_str(body["transaction_id"])
         target_seqno = self.create_and_wait_for_ledger_chunk(
             node=primary,
             timeout=timeout,
         )
-        if self._supports_operator_feature(
-            primary, "LedgerChunkRead"
-        ) and self._supports_operator_feature(primary, "SnapshotRead"):
-            return primary.get_public_state_from_api(
-                target_seqno,
-                timeout=timeout,
-            )
-
-        return primary.get_ledger_public_state_at(tx_id.seqno)
+        return primary.get_public_state_from_api(
+            target_seqno,
+            timeout=timeout,
+        )
 
     @functools.cached_property
     def cert_path(self):
         return os.path.join(self.common_dir, "service_cert.pem")
+
+    @functools.cached_property
+    def pq_cert_path(self):
+        return os.path.join(
+            self.common_dir,
+            os.path.basename(self.nodes[0].remote.pq_service_cert_file),
+        )
 
     @functools.cached_property
     def cert(self):
@@ -2317,15 +2577,15 @@ class Network:
             return
 
         with primary.client() as c:
-            r = c.get("/node/network")
-            valid_from, valid_to = infra.crypto.get_validity_period_from_pem_cert(
-                r.body.json()["service_certificate"]
-            )
+            network_info = c.get("/node/network").body.json()
+        valid_from, valid_to = infra.crypto.get_validity_period_from_pem_cert(
+            network_info["service_certificate"]
+        )
 
         if self.service_certificate_valid_from is None:
             # If the service certificate has not been renewed, assume that certificate has
             # been issued within this test run
-            expected_valid_from = datetime.now(timezone.utc) - timedelta(hours=1)
+            expected_valid_from = datetime.now(UTC) - timedelta(hours=1)
             if valid_from < expected_valid_from:
                 raise ValueError(
                     f'Service certificate is too old: valid from "{valid_from}" older than expected "{expected_valid_from}"'
@@ -2344,6 +2604,24 @@ class Network:
         validity_period = valid_to - valid_from + timedelta(seconds=1)
         LOG.info(
             f"Certificate validity period for service: {valid_from} - {valid_to} (for {validity_period})"
+        )
+
+    def verify_pq_service_certificate_validity_period(self, expected_validity_days):
+        pq_cert = self.get_pq_service_certificate()
+        assert pq_cert is not None, "Service has no ML-DSA certificate"
+        valid_from, valid_to = infra.crypto.get_validity_period_from_pem_cert(pq_cert)
+
+        expected_valid_to = valid_from + timedelta(
+            days=expected_validity_days, seconds=-1
+        )
+        if valid_to != expected_valid_to:
+            raise ValueError(
+                f'Validity period for ML-DSA service certificate is not as expected: valid to "{valid_to}" but expected "{expected_valid_to}"'
+            )
+
+        validity_period = valid_to - valid_from + timedelta(seconds=1)
+        LOG.info(
+            f"ML-DSA certificate validity period for service: {valid_from} - {valid_to} (for {validity_period})"
         )
 
     def refresh_service_identity_file(self, args):
@@ -2372,6 +2650,14 @@ class Network:
             assert r.status_code == 200, r
             current_ident = r.body.json()["service_certificate"]
         return current_ident
+
+    def get_pq_service_certificate(self, node=None):
+        # None when the service has no ML-DSA identity
+        n = node if node is not None else self.find_random_node()
+        with n.client() as c:
+            r = c.get("/node/network")
+            assert r.status_code == 200, r
+            return r.body.json().get("pq_service_certificate")
 
     def save_service_identity_to_file(self):
         current_ident = self.get_service_identity()

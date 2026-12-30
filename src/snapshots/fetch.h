@@ -2,12 +2,14 @@
 // Licensed under the Apache 2.0 License.
 #pragma once
 
+#include "ccf/ds/json.h"
 #include "ccf/ds/nonstd.h"
 #include "ccf/rest_verb.h"
 #include "ds/internal_logger.h"
-#include "http/curl.h"
 #include "http/http_builder.h"
+#include "http_client/curl.h"
 
+#include <algorithm>
 #include <charconv>
 #include <curl/curl.h>
 #include <llhttp/llhttp.h>
@@ -59,7 +61,7 @@
     } \
   } while (0)
 
-namespace snapshots
+namespace ccf::snapshots
 {
   struct SnapshotResponse
   {
@@ -75,7 +77,7 @@ namespace snapshots
   };
 
   static ContentRangeHeader parse_content_range_header(
-    const ccf::curl::CurlRequest& request)
+    const ccf::http_client::CurlRequest& request)
   {
     const auto& headers = request.get_response_headers();
 
@@ -142,6 +144,13 @@ namespace snapshots
       }
     }
 
+    const auto invalid_range = [&it]() {
+      return std::runtime_error(fmt::format(
+        "Invalid range in content-range header. Expected a non-empty range "
+        "ending before the total size, received: {}",
+        it->second));
+    };
+
     {
       // Use content-length to determine whether the sender used an exclusive or
       // inclusive range end
@@ -166,6 +175,16 @@ namespace snapshots
             "Could not parse length from content-length header: {}",
             length_it->second));
         }
+      }
+
+      // An empty or inverted range is invalid in either notation. Reject it
+      // before the arithmetic below, which needs the end not to precede the
+      // start
+      if (
+        content_length == 0 ||
+        parsed_values.inclusive_range_end < parsed_values.range_start)
+      {
+        throw invalid_range();
       }
 
       const auto range_length =
@@ -201,6 +220,13 @@ namespace snapshots
       }
     }
 
+    // After normalising the range end above, the range must end before the
+    // total size
+    if (parsed_values.inclusive_range_end >= parsed_values.total_size)
+    {
+      throw invalid_range();
+    }
+
     return parsed_values;
   }
 
@@ -212,11 +238,12 @@ namespace snapshots
   {
     try
     {
-      ccf::curl::UniqueCURL curl_easy;
+      ccf::http_client::UniqueCURL curl_easy;
       curl_easy.set_blob_opt(
         CURLOPT_CAINFO_BLOB, peer_ca.data(), peer_ca.size());
 
-      auto response_body = std::make_unique<ccf::curl::ResponseBody>(max_size);
+      auto response_body =
+        std::make_unique<ccf::http_client::ResponseBody>(max_size);
 
       // Get snapshot. This may be redirected multiple times, and we follow
       // these redirects ourself so we can extract the final URL. Once the
@@ -240,9 +267,14 @@ namespace snapshots
       size_t range_end = range_size;
       size_t inclusive_range_end = range_end - 1;
       bool fetched_all = false;
+      std::optional<size_t> snapshot_size = std::nullopt;
+
+      // Until the first range gives the snapshot's total size, accept no more
+      // than one range from the peer
+      response_body->maximum_size = std::min(range_size, max_size);
 
       auto process_partial_response =
-        [&](const ccf::curl::CurlRequest& request) {
+        [&](ccf::http_client::CurlRequest& request) {
           auto content_range = parse_content_range_header(request);
 
           if (content_range.range_start != range_start)
@@ -265,6 +297,38 @@ namespace snapshots
               range_start,
               inclusive_range_end,
               content_range.inclusive_range_end));
+          }
+
+          if (!snapshot_size.has_value())
+          {
+            // The first response gives the snapshot's total size. Reject a
+            // snapshot larger than max_size now, rather than after fetching
+            // max_size bytes of it
+            if (content_range.total_size > max_size)
+            {
+              throw std::runtime_error(fmt::format(
+                "Snapshot size ({} bytes) exceeds the maximum fetch size ({} "
+                "bytes)",
+                content_range.total_size,
+                max_size));
+            }
+            snapshot_size = content_range.total_size;
+
+            // The remaining ranges are appended to this buffer. Size it for
+            // the whole snapshot now (a no-op if this range holds all of it):
+            // growing it as they arrive copies it into a buffer twice as
+            // large, briefly holding both copies. A peer that then sends more
+            // than this total is cut off before the buffer can grow past it
+            auto* body = request.get_response_body();
+            body->buffer.reserve(content_range.total_size);
+            body->maximum_size = content_range.total_size;
+          }
+          else if (content_range.total_size != *snapshot_size)
+          {
+            throw std::runtime_error(fmt::format(
+              "Unexpected range response. Expected total size {}, received {}",
+              *snapshot_size,
+              content_range.total_size));
           }
 
           const auto content_range_exclusive_range_end =
@@ -302,17 +366,17 @@ namespace snapshots
           max_redirects,
           snapshot_url);
 
-        ccf::curl::UniqueSlist headers;
+        ccf::http_client::UniqueSlist headers;
         headers.append(
           ccf::http::headers::RANGE,
           fmt::format("bytes={}-{}", range_start, inclusive_range_end));
 
         CURLcode curl_response = CURLE_FAILED_INIT;
         long status_code = 0;
-        std::unique_ptr<ccf::curl::CurlRequest> request;
-        ccf::curl::CurlRequest::ResponseCallback response_callback =
+        std::unique_ptr<ccf::http_client::CurlRequest> request;
+        ccf::http_client::CurlRequest::ResponseCallback response_callback =
           [&curl_response, &status_code, &request](
-            std::unique_ptr<ccf::curl::CurlRequest>&& request_,
+            std::unique_ptr<ccf::http_client::CurlRequest>&& request_,
             CURLcode curl_response_,
             long status_code_) {
             curl_response = curl_response_;
@@ -320,8 +384,8 @@ namespace snapshots
             request = std::move(request_);
           };
 
-        ccf::curl::CurlRequest::synchronous_perform(
-          std::make_unique<ccf::curl::CurlRequest>(
+        ccf::http_client::CurlRequest::synchronous_perform(
+          std::make_unique<ccf::http_client::CurlRequest>(
             std::move(curl_easy),
             HTTP_GET,
             snapshot_url,
@@ -384,27 +448,28 @@ namespace snapshots
 
       while (!fetched_all)
       {
-        ccf::curl::UniqueSlist headers;
+        ccf::http_client::UniqueSlist headers;
         headers.append(
           ccf::http::headers::RANGE,
           fmt::format("bytes={}-{}", range_start, inclusive_range_end));
 
-        std::unique_ptr<ccf::curl::CurlRequest> snapshot_range_request;
+        std::unique_ptr<ccf::http_client::CurlRequest> snapshot_range_request;
         CURLcode curl_response = CURLE_OK;
         long snapshot_range_status_code = 0;
 
-        ccf::curl::CurlRequest::ResponseCallback snapshot_response_callback =
-          [&](
-            std::unique_ptr<ccf::curl::CurlRequest>&& request_,
-            CURLcode curl_response_,
-            long status_code_) {
-            snapshot_range_request = std::move(request_);
-            curl_response = curl_response_;
-            snapshot_range_status_code = status_code_;
-          };
+        ccf::http_client::CurlRequest::ResponseCallback
+          snapshot_response_callback =
+            [&](
+              std::unique_ptr<ccf::http_client::CurlRequest>&& request_,
+              CURLcode curl_response_,
+              long status_code_) {
+              snapshot_range_request = std::move(request_);
+              curl_response = curl_response_;
+              snapshot_range_status_code = status_code_;
+            };
 
-        ccf::curl::CurlRequest::synchronous_perform(
-          std::make_unique<ccf::curl::CurlRequest>(
+        ccf::http_client::CurlRequest::synchronous_perform(
+          std::make_unique<ccf::http_client::CurlRequest>(
             std::move(curl_easy),
             HTTP_GET,
             snapshot_url,

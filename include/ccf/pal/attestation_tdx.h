@@ -6,21 +6,22 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace ccf::pal::tdx
 {
   // Where this node's endorsing collateral comes from, and under what policy it
   // is appraised.
   //
-  // Unlike SEV-SNP, a TDX quote does not travel with its endorsements. Intel's
-  // collateral is published per platform *model* (identified by FMSPC), not per
-  // node, and it expires roughly monthly, so it is supplied to the platform
-  // out-of-band -- across a data diode in an air-gapped deployment -- as a
-  // signed bundle on disk. Each node therefore appraises every quote it sees,
-  // its own and its peers', against its own locally supplied bundle. A node
-  // joining from a platform model this node has no collateral for will fail
-  // verification with an absent-platform error, which is the correct and
-  // legible outcome.
+  // Intel's collateral is published per platform *model* (identified by FMSPC),
+  // not per node, and it expires roughly monthly, so it is supplied to the
+  // platform out-of-band -- across a data diode in an air-gapped deployment --
+  // as a signed bundle on disk. A node takes the collateral for its own
+  // platform from its bundle and sends it with its quote, as the quote's
+  // endorsements. Other nodes verify the quote against those, so they need no
+  // collateral for a platform model other than their own. A quote without
+  // endorsements is verified against the bundle of the node that verifies it,
+  // and fails if that has nothing for the quote's platform model.
   struct CollateralConfig
   {
     // A bundle directory, or a root containing a `current` symlink to one. The
@@ -33,10 +34,15 @@ namespace ccf::pal::tdx
     // belongs in the node's configuration, not in the bundle.
     std::string syncer_pubkey_hex;
 
-    // A libcnap HardwarePolicy as JSON: accepted TCB statuses, the TCB channel
-    // (`standard` or `early`), advisory denylist, freshness grace windows.
+    // A libtav HardwarePolicy as JSON: accepted TCB statuses, the TCB channel
+    // (`standard` or `early`), advisory denylist.
     // Absent means the library's default policy, which accepts UpToDate and
-    // SwHardeningNeeded on the `standard` channel with no grace anywhere.
+    // SWHardeningNeeded on the `standard` channel.
+    //
+    // It applies in addition to the TCB policy in the KV, so it can only refuse
+    // more nodes than governance does. Two things that a libtav policy can
+    // allow are refused here whatever it says: a TD in debug mode, and a quote
+    // that passes only under a freshness grace window.
     //
     // Note that the channel is a deployment decision that can flip a verdict on
     // otherwise identical hardware: the same quote can be UpToDate against
@@ -59,7 +65,7 @@ namespace ccf::pal::tdx
   // TDX quote without one is an error, not an unverified pass.
   bool has_collateral_config();
 
-  // What libcnap concluded about a quote, in CCF's vocabulary.
+  // What libtav concluded about a quote, in CCF's vocabulary.
   //
   // A verdict is the audit trail behind a trust decision, so more than the two
   // values `verify_quote()` can return is carried here: the TCB appraisal and
@@ -77,9 +83,11 @@ namespace ccf::pal::tdx
     // 64 bytes. CCF places SHA-256 of the node's public key in the first 32.
     std::vector<uint8_t> report_data;
     // RTMR0..RTMR3, 48 bytes each, in register order. On direct boot MRTD
-    // measures only the virtual firmware; the guest kernel and command line
-    // (and through it a dm-verity root hash) land in RTMR1 and RTMR2, so these
-    // are what bind a quote to a guest image. Passed through, not judged.
+    // measures only the virtual firmware. What the host gives the guest before
+    // it boots, such as ACPI tables, lands in RTMR0, and the guest kernel and
+    // command line (and through it a dm-verity root hash) in RTMR1 and RTMR2,
+    // so these are what bind a quote to a guest image. Passed through, not
+    // judged.
     std::vector<std::vector<uint8_t>> runtime_measurements;
 
     // Intel's appraisal of the platform's firmware and microcode state.
@@ -88,8 +96,10 @@ namespace ccf::pal::tdx
     // sane thing for a join policy to set a floor on: it says "collateral at
     // least this recent", which a status string cannot.
     uint32_t tcb_evaluation_data_number = 0;
-    // "standard" or "early". The same quote can be UpToDate on one and
-    // OutOfDate on the other, so a verdict is meaningless without it.
+    // "standard" or "early", as declared by whoever supplied the collateral.
+    // Informational: the signed collateral does not name its channel, so this
+    // cannot be checked. Use tcb_evaluation_data_number to decide whether the
+    // collateral is recent enough.
     std::string tcb_channel;
     // The platform model and configuration this quote came from, 12 hex
     // characters. Intel publishes collateral per FMSPC, so this is also the
@@ -97,10 +107,16 @@ namespace ccf::pal::tdx
     std::string fmspc;
     std::vector<std::string> advisory_ids;
 
-    // Non-empty if a configured grace window let evidence pass that would
-    // otherwise have been rejected. Never silent.
-    bool degraded = false;
+    // The DEBUG bit of the TD's attributes. A returned verdict always has it
+    // false: verdict_from_json() refuses a debug TD outright.
+    bool debug = true;
   };
+
+  // Turn libtav's verdict JSON into a Verdict. Throws if a claim is missing or
+  // malformed, if the TD is in debug mode, or if the quote passed only under a
+  // grace window, whatever the hardware policy allowed. verify() uses this; it
+  // is separate so it can be tested without hardware or collateral.
+  Verdict verdict_from_json(std::string_view tav_verdict);
 
   // Verify a TDX quote and return everything CCF needs from it.
   //
@@ -114,8 +130,8 @@ namespace ccf::pal::tdx
   //
   // The callback exists for symmetry with the SEV-SNP path, where it is the
   // hook that fetches endorsements from a server before the node may start. On
-  // TDX there is nothing to fetch -- collateral is local -- so it is invoked
-  // immediately with empty endorsements.
+  // TDX there is nothing to fetch, so it is invoked immediately, with the
+  // collateral for this platform from the node's own bundle as endorsements.
   void generate_tdx_quote(
     PlatformAttestationReportData& report_data,
     RetrieveEndorsementCallback endorsement_cb);

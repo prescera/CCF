@@ -3,12 +3,13 @@
 #pragma once
 
 #include "ccf/crypto/verifier.h"
-#include "ccf/pal/locking.h"
+#include "ccf/ds/locking.h"
 #include "ccf/tx_status.h"
-#include "consensus/aft/raft_types.h"
+#include "consensus/aft/cft_types.h"
 #include "ds/internal_logger.h"
 #include "kv/kv_types.h"
 
+#include <atomic>
 #include <deque>
 #include <map>
 #include <set>
@@ -130,15 +131,48 @@ namespace aft
     }
   };
 
+  // Copyable leadership state with atomic reads and writes.
+  class AtomicLeadershipState
+  {
+    std::atomic<ccf::kv::LeadershipState> value;
+
+  public:
+    AtomicLeadershipState(
+      ccf::kv::LeadershipState value_ = ccf::kv::LeadershipState::None) :
+      value(value_)
+    {}
+
+    AtomicLeadershipState(const AtomicLeadershipState& other) :
+      value(other.load())
+    {}
+
+    AtomicLeadershipState& operator=(const AtomicLeadershipState& other)
+    {
+      if (this != &other)
+      {
+        store(other.load());
+      }
+      return *this;
+    }
+
+    [[nodiscard]] ccf::kv::LeadershipState load() const
+    {
+      return value.load(std::memory_order_acquire);
+    }
+
+    void store(ccf::kv::LeadershipState value_)
+    {
+      value.store(value_, std::memory_order_release);
+    }
+  };
+
   struct State
   {
-    State(ccf::NodeId node_id_, bool pre_vote_enabled_ = true) :
-      node_id(std::move(node_id_)),
-      pre_vote_enabled(pre_vote_enabled_)
-    {}
+    State(ccf::NodeId node_id_) : node_id(std::move(node_id_)) {}
+
     State() = default;
 
-    ccf::pal::Mutex lock;
+    ccf::ds::Mutex lock;
 
     ccf::NodeId node_id;
     ccf::View current_view = 0;
@@ -153,7 +187,8 @@ namespace aft
     // transition from Follower to Leader on the initial node at startup,
     // the state machine is made up of the following transitions:
     //
-    // Follower -> Candidate, when election timeout expires
+    // Follower -> PreVoteCandidate, when election timeout expires
+    // PreVoteCandidate -> Candidate, upon collecting enough pre-votes
     // Follower -> Retired, when commit advances past the last config containing
     // the node
     // Candidate -> Leader, upon collecting enough votes
@@ -161,7 +196,15 @@ namespace aft
     // the node
     // Leader -> Follower, when receiving entries for a newer term
     // Candidate -> Follower, when receiving entries for a newer term
-    ccf::kv::LeadershipState leadership_state = ccf::kv::LeadershipState::None;
+    //
+    // Written only under `lock`, but read without it by the unsynchronised
+    // accessors (is_primary(), is_candidate(), ...) which callers outside
+    // CFT rely on. Atomic so those reads are not data races. Taking
+    // `lock` in those accessors instead is not an option: Store::commit()
+    // calls is_primary() while holding the KV version lock, and Aft calls
+    // into the Store from under `lock`, so locking here would invert an
+    // existing lock order.
+    AtomicLeadershipState leadership_state;
     ccf::kv::MembershipState membership_state =
       ccf::kv::MembershipState::Active;
 
@@ -173,23 +216,6 @@ namespace aft
     // Index at which this node observes its retired_committed, only set when
     // that index itself is committed
     std::optional<ccf::SeqNo> retired_committed_idx = std::nullopt;
-
-    bool pre_vote_enabled = true;
   };
-  DECLARE_JSON_TYPE_WITH_OPTIONAL_FIELDS(State);
-  DECLARE_JSON_REQUIRED_FIELDS(
-    State,
-    node_id,
-    current_view,
-    last_idx,
-    commit_idx,
-    leadership_state,
-    membership_state,
-    pre_vote_enabled);
-  DECLARE_JSON_OPTIONAL_FIELDS(
-    State,
-    retirement_phase,
-    retirement_idx,
-    retirement_committable_idx,
-    retired_committed_idx);
+
 }

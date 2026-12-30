@@ -5,40 +5,43 @@
 //
 // Everything TDX-specific -- quote parsing, the PCK certificate chain, CRLs,
 // TCB Info and QE Identity appraisal, the SGX PKI a TDX quote is signed under,
-// and the collateral bundle format -- lives in libcnap, behind the C ABI
-// declared in <cnap/cnap.h>. This file translates between that ABI and CCF's
+// and the collateral bundle format -- lives in libtav, behind the C ABI
+// declared in <tav/tav.h>. This file translates between that ABI and CCF's
 // platform abstraction, and does nothing else. It deliberately contains no
 // knowledge of the quote layout: if a claim is needed, it is read from the
-// verdict libcnap returns, not parsed out of the quote here.
+// verdict libtav returns, not parsed out of the quote here.
 
 #include "ccf/pal/attestation_tdx.h"
 
 #include "ccf/ds/hex.h"
+#include "ccf/ds/json.h"
 #include "ccf/pal/attestation.h"
 #include "ccf/pal/measurement.h"
 #include "ccf/pal/report_data.h"
 #include "ds/internal_logger.h"
 
-#include <cnap/cnap.h>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <tav/tav.h>
 
 namespace ccf::pal
 {
   namespace
   {
-    // libcnap allocates through Rust's allocator, so its returns must be
+    // libtav allocates through Rust's allocator, so its returns must be
     // released through its own free functions and no others.
-    struct CnapString
+    struct TavString
     {
       char* p = nullptr;
-      ~CnapString()
+
+      ~TavString()
       {
-        cnap_string_free(p);
+        tav_string_free(p);
       }
-      CnapString() = default;
-      CnapString(const CnapString&) = delete;
-      CnapString& operator=(const CnapString&) = delete;
+
+      TavString() = default;
+      TavString(const TavString&) = delete;
+      TavString& operator=(const TavString&) = delete;
 
       [[nodiscard]] std::string view() const
       {
@@ -46,17 +49,19 @@ namespace ccf::pal
       }
     };
 
-    struct CnapBytes
+    struct TavBytes
     {
       uint8_t* p = nullptr;
       size_t len = 0;
-      ~CnapBytes()
+
+      ~TavBytes()
       {
-        cnap_bytes_free(p, len);
+        tav_bytes_free(p, len);
       }
-      CnapBytes() = default;
-      CnapBytes(const CnapBytes&) = delete;
-      CnapBytes& operator=(const CnapBytes&) = delete;
+
+      TavBytes() = default;
+      TavBytes(const TavBytes&) = delete;
+      TavBytes& operator=(const TavBytes&) = delete;
     };
 
     std::optional<tdx::CollateralConfig>& collateral_config()
@@ -89,7 +94,7 @@ namespace ccf::pal
       std::string channel;
     };
 
-    // Unpack the envelope cnap_bundle_export_collateral() produced. The channel
+    // Unpack the envelope tav_bundle_export_collateral() produced. The channel
     // has to travel with the collateral because it is a parameter to Intel's
     // API rather than a field in the response, so it cannot be recovered from
     // the document itself -- and the two channels legitimately disagree about
@@ -99,7 +104,8 @@ namespace ccf::pal
       nlohmann::json envelope;
       try
       {
-        envelope = nlohmann::json::parse(raw.begin(), raw.end());
+        // A joining node sends these before anything about it is checked.
+        envelope = ccf::parse_json_safe(raw.begin(), raw.end());
       }
       catch (const std::exception& e)
       {
@@ -135,8 +141,8 @@ namespace ccf::pal
     {
       const auto& config = require_collateral_config();
 
-      CnapString out;
-      const auto rc = cnap_bundle_export_collateral(
+      TavString out;
+      const auto rc = tav_bundle_export_collateral(
         quote.data(),
         quote.size(),
         config.bundle_dir.c_str(),
@@ -144,14 +150,14 @@ namespace ccf::pal
         config.policy_json.has_value() ? config.policy_json->c_str() : nullptr,
         &out.p);
 
-      if (rc != CNAP_OK)
+      if (rc != TAV_OK)
       {
         // Fatal, and fatal early: a node whose bundle does not cover its own
         // platform cannot verify its own quote either, so it would fail a
         // moment later with a less obvious message.
         throw std::logic_error(fmt::format(
           "Intel TDX: could not export the collateral endorsing this node's "
-          "own quote (cnap rc {}): {}",
+          "own quote (tav rc {}): {}",
           rc,
           out.view()));
       }
@@ -188,9 +194,7 @@ namespace ccf::pal
     }
 
     // Summarise a verdict for the node log. A verdict is the audit trail for a
-    // trust decision, so the interesting parts are recorded even on success --
-    // in particular any degradation, which means a grace window let evidence
-    // pass that would otherwise have been rejected.
+    // trust decision, so the interesting parts are recorded even on success.
     void log_verdict(const nlohmann::json& verdict)
     {
       const auto tcb_status = verdict.value("tcb_status", "unknown");
@@ -210,17 +214,6 @@ namespace ccf::pal
       {
         LOG_INFO_FMT(
           "Intel TDX: platform carries advisories {}", advisories->dump());
-      }
-
-      const auto degradations = verdict.find("degradations");
-      if (degradations != verdict.end() && !degradations->empty())
-      {
-        // Not a failure, but never silent: a configured relaxation was applied,
-        // and whoever audits this node needs to see it.
-        LOG_FAIL_FMT(
-          "Intel TDX: attestation passed only because a grace window applied: "
-          "{}",
-          degradations->dump());
       }
     }
   }
@@ -246,11 +239,11 @@ namespace ccf::pal
       // SEV-SNP path, and what verify_quoted_node_public_key() checks against
       // later.
       //
-      // Note this is deliberately *not* libcnap's binding profile v1, which
+      // Note this is deliberately *not* libtav's binding profile v1, which
       // splits report_data into a verifier-chosen nonce half and a session-key
       // half. CCF has its own binding convention and no nonce at this point in
-      // startup, so cnap_generate_quote() is used rather than cnap_attest(),
-      // and the binding is checked by CCF rather than by libcnap.
+      // startup, so tav_generate_quote() is used rather than tav_attest(),
+      // and the binding is checked by CCF rather than by libtav.
       std::array<uint8_t, tdx_attestation_report_data_size> padded{};
       if (report_data.data.size() > padded.size())
       {
@@ -262,17 +255,17 @@ namespace ccf::pal
       std::copy(
         report_data.data.begin(), report_data.data.end(), padded.begin());
 
-      CnapBytes quote;
-      CnapString meta;
-      const auto rc = cnap_generate_quote(
+      TavBytes quote;
+      TavString meta;
+      const auto rc = tav_generate_quote(
         padded.data(), padded.size(), &quote.p, &quote.len, &meta.p);
-      if (rc != CNAP_OK)
+      if (rc != TAV_OK)
       {
-        // libcnap distinguishes "configfs is not mounted in this container"
+        // libtav distinguishes "configfs is not mounted in this container"
         // from "this is not a confidential guest", which are different things
         // to fix, so its diagnosis is surfaced rather than replaced.
         throw std::logic_error(fmt::format(
-          "Intel TDX: quote generation failed (cnap rc {}): {}",
+          "Intel TDX: quote generation failed (tav rc {}): {}",
           rc,
           meta.view()));
       }
@@ -297,83 +290,24 @@ namespace ccf::pal
 
   namespace tdx
   {
-    Verdict verify(const QuoteInfo& quote_info)
+    Verdict verdict_from_json(std::string_view tav_verdict)
     {
-      if (quote_info.format != QuoteFormat::intel_tdx_v1)
-      {
-        throw std::logic_error(fmt::format(
-          "Unexpected attestation report to verify for Intel TDX: {}",
-          quote_info.format));
-      }
-
-      const auto& config = require_collateral_config();
-      const char* policy =
-        config.policy_json.has_value() ? config.policy_json->c_str() : nullptr;
-
-      CnapString out;
-      int32_t rc = 0;
-
-      if (quote_info.endorsements.empty())
-      {
-        // No endorsements travelling with the quote, so appraise it against
-        // this node's own bundle. This is the path for a quote produced before
-        // endorsements were carried, and for any caller that deliberately
-        // supplies only a quote.
-        rc = cnap_verify_quote(
-          quote_info.quote.data(),
-          quote_info.quote.size(),
-          config.bundle_dir.c_str(),
-          config.syncer_pubkey_hex.c_str(),
-          policy,
-          // No binding: CCF binds the quote to the node's identity through
-          // report_data, and checks that itself in
-          // verify_quoted_node_public_key().
-          nullptr,
-          // Zero means "use the system clock". CCF has no better instant to
-          // offer here; re-appraising archived evidence as of a past instant is
-          // a separate concern, and is why the collateral is recorded at all.
-          0,
-          &out.p);
-      }
-      else
-      {
-        // Endorsements came with the quote. Preferring them is what lets a node
-        // verify a peer whose platform model it has never synced collateral
-        // for, and what lets this same evidence be re-appraised later from the
-        // ledger alone.
-        //
-        // The collateral is Intel-signed and chains to a pinned root, so an
-        // attester cannot forge it. It could still present older, genuinely
-        // valid collateral under which its platform looks more current than it
-        // is -- which is why the consortium's TCB floor is checked separately,
-        // against the KV, in verify_tcb_version_against_store().
-        const auto envelope = parse_endorsements(quote_info.endorsements);
-
-        rc = cnap_verify_quote_with_collateral(
-          quote_info.quote.data(),
-          quote_info.quote.size(),
-          envelope.collateral_json.c_str(),
-          envelope.channel.c_str(),
-          policy,
-          nullptr,
-          0,
-          &out.p);
-      }
-
-      if (rc != CNAP_OK)
-      {
-        // CNAP_OK is returned only when a verdict exists *and* is trusted, so
-        // any other code is a rejection. The verdict, when there is one, names
-        // the check that failed.
-        throw std::logic_error(fmt::format(
-          "Intel TDX: attestation verification failed (cnap rc {}): {}",
-          rc,
-          out.view()));
-      }
-
-      const auto parsed = nlohmann::json::parse(out.view());
+      const auto parsed = ccf::parse_json_safe(tav_verdict);
       const auto& claims = parsed.at("claims");
       const auto& collateral = parsed.at("collateral");
+
+      // libtav lists here each grace window that the quote needed to pass, and
+      // leaves the field out if there was none. The windows come from
+      // attestation.tdx_policy_file, which governance does not see, so a quote
+      // that needs one is refused. That way the file can only refuse more.
+      const auto degradations = parsed.find("degradations");
+      if (degradations != parsed.end() && !degradations->empty())
+      {
+        throw std::logic_error(fmt::format(
+          "Intel TDX: the quote passed only under a grace window, which is "
+          "refused whatever the hardware policy allows: {}",
+          degradations->dump()));
+      }
 
       log_verdict(parsed);
 
@@ -404,6 +338,25 @@ namespace ccf::pal
           ccf::ds::from_hex(rtmr.get<std::string>()));
       }
 
+      // A TD in debug mode lets the host read and change its memory, so its
+      // measurements mean nothing. libtav refuses one only when its hardware
+      // policy says so, and that policy comes from the node's configuration,
+      // which is not measured. So the refusal is made here, unconditionally,
+      // and a verdict that does not say is refused too.
+      const auto debug = claims.find("debug");
+      if (debug == claims.end() || !debug->is_boolean())
+      {
+        throw std::logic_error(
+          "Intel TDX: verdict does not say whether the TD is in debug mode");
+      }
+      verdict.debug = debug->get<bool>();
+      if (verdict.debug)
+      {
+        throw std::logic_error(
+          "Intel TDX: the TD is in debug mode; it is refused whatever the "
+          "hardware policy allows");
+      }
+
       verdict.tcb_status = parsed.value("tcb_status", "");
       verdict.tcb_evaluation_data_number =
         collateral.value("tcb_eval_data_number", 0);
@@ -421,10 +374,84 @@ namespace ccf::pal
         verdict.advisory_ids = advisories->get<std::vector<std::string>>();
       }
 
-      const auto degradations = parsed.find("degradations");
-      verdict.degraded = degradations != parsed.end() && !degradations->empty();
-
       return verdict;
+    }
+
+    Verdict verify(const QuoteInfo& quote_info)
+    {
+      if (quote_info.format != QuoteFormat::intel_tdx_v1)
+      {
+        throw std::logic_error(fmt::format(
+          "Unexpected attestation report to verify for Intel TDX: {}",
+          quote_info.format));
+      }
+
+      const auto& config = require_collateral_config();
+      const char* policy =
+        config.policy_json.has_value() ? config.policy_json->c_str() : nullptr;
+
+      TavString out;
+      int32_t rc = 0;
+
+      if (quote_info.endorsements.empty())
+      {
+        // No endorsements travelling with the quote, so appraise it against
+        // this node's own bundle. This is the path for a quote produced before
+        // endorsements were carried, and for any caller that deliberately
+        // supplies only a quote.
+        rc = tav_verify_quote(
+          quote_info.quote.data(),
+          quote_info.quote.size(),
+          config.bundle_dir.c_str(),
+          config.syncer_pubkey_hex.c_str(),
+          policy,
+          // No binding: CCF binds the quote to the node's identity through
+          // report_data, and checks that itself in
+          // verify_quoted_node_public_key().
+          nullptr,
+          // Zero means "use the system clock". CCF has no better instant to
+          // offer here; re-appraising archived evidence as of a past instant is
+          // a separate concern, and is why the collateral is recorded at all.
+          0,
+          &out.p);
+      }
+      else
+      {
+        // Endorsements came with the quote. Preferring them is what lets a node
+        // verify a peer whose platform model it has never synced collateral
+        // for, and what lets this same evidence be re-appraised later from the
+        // ledger alone.
+        //
+        // The collateral is Intel-signed and chains to a pinned root, so an
+        // attester cannot forge it. It could still present older, genuinely
+        // valid collateral under which its platform looks more current than it
+        // is -- which is why the consortium's TCB floor is checked separately,
+        // against the KV, in verify_tcb_version_against_store().
+        const auto envelope = parse_endorsements(quote_info.endorsements);
+
+        rc = tav_verify_quote_with_collateral(
+          quote_info.quote.data(),
+          quote_info.quote.size(),
+          envelope.collateral_json.c_str(),
+          envelope.channel.c_str(),
+          policy,
+          nullptr,
+          0,
+          &out.p);
+      }
+
+      if (rc != TAV_OK)
+      {
+        // TAV_OK is returned only when a verdict exists *and* is trusted, so
+        // any other code is a rejection. The verdict, when there is one, names
+        // the check that failed.
+        throw std::logic_error(fmt::format(
+          "Intel TDX: attestation verification failed (tav rc {}): {}",
+          rc,
+          out.view()));
+      }
+
+      return verdict_from_json(out.view());
     }
   }
 

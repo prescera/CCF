@@ -27,6 +27,7 @@ DEFAULT_MAX_OPEN_SESSIONS_HARD = DEFAULT_MAX_OPEN_SESSIONS_SOFT + 10
 
 DEFAULT_MAX_HTTP_BODY_SIZE = 1024 * 1024
 DEFAULT_MAX_HTTP_HEADER_SIZE = 16 * 1024
+DEFAULT_MAX_HTTP_REQUEST_TARGET_SIZE = 16 * 1024
 DEFAULT_MAX_HTTP_HEADERS_COUNT = 256
 
 DEFAULT_MAX_CONCURRENT_STREAMS_COUNT = 100
@@ -69,6 +70,25 @@ class Interface:
     port: int = 0
 
 
+@dataclass
+class NodeToNodeInterface(Interface):
+    published_address: str | None = None
+
+    @staticmethod
+    def to_json(interface: "NodeToNodeInterface") -> dict[str, str]:
+        result = {"bind_address": make_address(interface.host, interface.port)}
+        if interface.published_address is not None:
+            result["published_address"] = interface.published_address
+        return result
+
+    @staticmethod
+    def from_json(data: dict[str, str]) -> "NodeToNodeInterface":
+        host, port = split_netloc(data["bind_address"])
+        return NodeToNodeInterface(
+            host=host, port=port, published_address=data.get("published_address")
+        )
+
+
 class NodeRole(str, Enum):
     primary = "primary"
     backup = "backup"
@@ -89,17 +109,25 @@ class TargetRole:
 
 @dataclass
 class NodeByRoleResolver:
-    target: TargetRole = field(default_factory=lambda: TargetRole(NodeRole.primary))
+    # A None target omits the role, so the node targets the role of the
+    # redirections field (to_primary or to_backup) this resolver configures
+    target: TargetRole | None = field(
+        default_factory=lambda: TargetRole(NodeRole.primary)
+    )
     kind: str = "NodeByRole"
 
     @staticmethod
     def to_json(nbrr):
-        return asdict(nbrr)
+        j = {"kind": nbrr.kind}
+        if nbrr.target is not None:
+            j["target"] = TargetRole.to_json(nbrr.target)
+        return j
 
     @staticmethod
     def from_json(json):
         nbrr = NodeByRoleResolver()
-        nbrr.target = TargetRole.from_json(json["target"])
+        target = json.get("target", None)
+        nbrr.target = TargetRole.from_json(target) if target else None
         return nbrr
 
 
@@ -125,16 +153,22 @@ RedirectionResolver = NodeByRoleResolver | StaticAddressResolver
 
 @dataclass
 class RedirectionConfig:
-    to_primary: NodeByRoleResolver = field(default_factory=lambda: NodeByRoleResolver())
-    to_backup: NodeByRoleResolver = field(
+    to_primary: NodeByRoleResolver | StaticAddressResolver | None = field(
+        default_factory=lambda: NodeByRoleResolver()
+    )
+    to_backup: NodeByRoleResolver | StaticAddressResolver | None = field(
         default_factory=lambda: NodeByRoleResolver(target=TargetRole(NodeRole.backup))
     )
 
     @staticmethod
     def to_json(rc):
         return {
-            "to_primary": rc.to_primary.to_json(rc.to_primary),
-            "to_backup": rc.to_backup.to_json(rc.to_backup),
+            name: resolver.to_json(resolver)
+            for name, resolver in (
+                ("to_primary", rc.to_primary),
+                ("to_backup", rc.to_backup),
+            )
+            if resolver is not None
         }
 
     @staticmethod
@@ -180,6 +214,9 @@ class RPCInterface(Interface):
     max_http_header_size: int | None = field(
         default_factory=lambda: DEFAULT_MAX_HTTP_HEADER_SIZE
     )
+    max_http_request_target_size: int | None = field(
+        default_factory=lambda: DEFAULT_MAX_HTTP_REQUEST_TARGET_SIZE
+    )
     max_http_headers_count: int | None = field(
         default_factory=lambda: DEFAULT_MAX_HTTP_HEADERS_COUNT
     )
@@ -196,7 +233,7 @@ class RPCInterface(Interface):
     forwarding_timeout_ms: int | None = field(
         default_factory=lambda: DEFAULT_FORWARDING_TIMEOUT_MS
     )
-    redirections: RedirectionConfig | None = None
+    redirections: RedirectionConfig | None = field(default_factory=RedirectionConfig)
     app_protocol: str = field(default_factory=lambda: "HTTP1")
 
     def apply_args(self, args):
@@ -204,6 +241,7 @@ class RPCInterface(Interface):
         self.max_open_sessions_hard = args.max_open_sessions_hard
         self.max_http_body_size = args.max_http_body_size
         self.max_http_header_size = args.max_http_header_size
+        self.max_http_request_target_size = args.max_http_request_target_size
         self.max_http_headers_count = args.max_http_headers_count
         self.forwarding_timeout_ms = args.forwarding_timeout_ms
         self.app_protocol = "HTTP2" if args.http2 else "HTTP1"
@@ -227,6 +265,7 @@ class RPCInterface(Interface):
         http_config = {
             "max_body_size": str(interface.max_http_body_size),
             "max_header_size": str(interface.max_http_header_size),
+            "max_request_target_size": str(interface.max_http_request_target_size),
             "max_headers_count": interface.max_http_headers_count,
         }
         if interface.app_protocol == "HTTP2":
@@ -284,6 +323,8 @@ class RPCInterface(Interface):
         )
         if "redirections" in json:
             interface.redirections = RedirectionConfig.from_json(json["redirections"])
+        else:
+            interface.redirections = None
         if "endorsement" in json:
             interface.endorsement = Endorsement.from_json(json["endorsement"])
         interface.accepted_endpoints = json.get("accepted_endpoints")
@@ -313,6 +354,7 @@ class HostSpec:
             ),
         }
     )
+    node_to_node_tls_interface: NodeToNodeInterface | None = None
 
     def get_primary_interface(self):
         return self.rpc_interfaces[PRIMARY_RPC_INTERFACE]
@@ -321,6 +363,10 @@ class HostSpec:
         return self.rpc_interfaces[FILE_SERVING_RPC_INTERFACE]
 
     def with_args(self, args):
+        if getattr(args, "node_to_node_tls", False):
+            self.node_to_node_tls_interface = NodeToNodeInterface(
+                host=self.get_primary_interface().host
+            )
         for interface in self.rpc_interfaces.values():
             interface.apply_args(args)
         return self
@@ -354,6 +400,18 @@ if __name__ == "__main__":
         after = before.from_json(j)
         assert before == after, f"Inaccurate JSON roundtrip:\n {before}\n!=\n {after}"
 
+    n2n = NodeToNodeInterface(host="127.0.0.1")
+    test_roundtrip(n2n)
+    assert NodeToNodeInterface.to_json(n2n) == {"bind_address": "127.0.0.1:0"}
+    n2n = NodeToNodeInterface(
+        host="::1", port=8082, published_address="[2001:db8::1]:9082"
+    )
+    test_roundtrip(n2n)
+    assert NodeToNodeInterface.to_json(n2n) == {
+        "bind_address": "[::1]:8082",
+        "published_address": "[2001:db8::1]:9082",
+    }
+
     rc = RedirectionConfig()
     test_roundtrip(rc)
 
@@ -363,5 +421,31 @@ if __name__ == "__main__":
     rc.to_backup = NodeByRoleResolver(target=TargetRole(NodeRole.backup))
     test_roundtrip(rc)
 
+    rc.to_primary = NodeByRoleResolver(target=None)
+    rc.to_backup = NodeByRoleResolver(target=None)
+    test_roundtrip(rc)
+    roleless_json = RedirectionConfig.to_json(rc)
+    assert roleless_json["to_backup"] == {"kind": "NodeByRole"}, roleless_json
+    assert "target" not in roleless_json["to_primary"], roleless_json
+
     hc = HostSpec()
     test_roundtrip(hc)
+
+    default_interface = RPCInterface.to_json(RPCInterface())
+    assert (
+        default_interface["redirections"]["to_primary"]["target"]["role"] == "primary"
+    )
+    assert default_interface["redirections"]["to_backup"]["target"]["role"] == "backup"
+
+    legacy_interface = RPCInterface(redirections=None)
+    test_roundtrip(legacy_interface)
+    legacy_json = RPCInterface.to_json(legacy_interface)
+    assert "redirections" not in legacy_json
+    assert RPCInterface.from_json(legacy_json).redirections is None
+
+    empty_interface = RPCInterface(
+        redirections=RedirectionConfig(to_primary=None, to_backup=None)
+    )
+    empty_json = RPCInterface.to_json(empty_interface)
+    assert empty_json["redirections"] == {}
+    assert RPCInterface.from_json(empty_json).redirections == RedirectionConfig()

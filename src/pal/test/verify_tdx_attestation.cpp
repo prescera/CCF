@@ -6,7 +6,7 @@
 // endorsements over the network; TDX collateral is supplied locally, so this
 // tool takes a bundle directory instead and needs no network at all.
 //
-// This exercises the whole verification half of the TDX path -- the libcnap
+// This exercises the whole verification half of the TDX path -- the libtav
 // link, the collateral configuration, the verdict parsing and the claim
 // extraction -- on a machine that is not itself a Trust Domain, which is where
 // quote *generation* would be needed.
@@ -44,7 +44,7 @@ int main(int argc, char** argv)
 
   std::string policy_file;
   app.add_option(
-    "--policy", policy_file, "Policy JSON file. Defaults to libcnap's default");
+    "--policy", policy_file, "Policy JSON file. Defaults to libtav's default");
 
   std::string expected_measurement;
   app.add_option(
@@ -82,6 +82,23 @@ int main(int argc, char** argv)
   std::cout << "Verified Intel TDX attestation" << '\n';
   std::cout << "  MRTD        : " << measurement.hex_str() << '\n';
   std::cout << "  report_data : " << report_data.hex_str() << '\n';
+
+  // What a node from this TD must have registered to join: the
+  // add_tdx_config_id and add_tdx_runtime_measurements arguments, and the
+  // join-policy entry of the latter.
+  const auto verdict = ccf::pal::tdx::verify(quote_info);
+  std::cout << "  MRCONFIGID  : " << verdict.config_id.hex_str() << '\n';
+  if (verdict.runtime_measurements.size() == 4)
+  {
+    const auto rtmr0 = ccf::ds::to_hex(verdict.runtime_measurements[0]);
+    const auto rtmr1 = ccf::ds::to_hex(verdict.runtime_measurements[1]);
+    const auto rtmr2 = ccf::ds::to_hex(verdict.runtime_measurements[2]);
+    std::cout << "  RTMR0       : " << rtmr0 << '\n';
+    std::cout << "  RTMR1       : " << rtmr1 << '\n';
+    std::cout << "  RTMR2       : " << rtmr2 << '\n';
+    std::cout << "  join tuple  : " << measurement.hex_str() << ':' << rtmr0
+              << ':' << rtmr1 << ':' << rtmr2 << '\n';
+  }
 
   if (!expected_measurement.empty())
   {

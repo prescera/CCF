@@ -14,7 +14,7 @@ import tempfile
 import time
 import urllib.parse
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 
 import ccf._versionifier
@@ -33,6 +33,16 @@ import infra.remote
 BASE_NODE_CLIENT_HOST = "127.100.0.0"
 
 NODE_STARTUP_RETRY_COUNT = 5
+
+COMMITTED_PREFIX_FILE_SUFFIX = getattr(
+    ccf.ledger,
+    "COMMITTED_PREFIX_FILE_SUFFIX",
+    # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+    # Once release tests use ccf >= 7.0.19, delete all compatibility blocks.
+    # Then run the usual Ruff and Black automatic fixes.
+    ".committed_prefix",
+    # END SDK 7.0.18 compatibility.
+)
 
 
 class NodeNetworkState(Enum):
@@ -211,6 +221,9 @@ class Node:
                 self.n2n_interface = infra.interfaces.Interface(
                     host=rpc_interface.host, port=node_port
                 )
+                tls_interface = self.host.node_to_node_tls_interface
+                if tls_interface is not None and tls_interface.host == "localhost":
+                    tls_interface.host = rpc_interface.host
 
             # These helpers use the underscored ledger chunk endpoint, which is
             # only supported from 7.0.0-dev13 onwards.
@@ -326,7 +339,7 @@ class Node:
         if self.version is None or Version(strip_version(self.version)) > Version(
             "7.0.0-dev1"
         ):
-            lib_path = lib_name
+            lib_path = infra.path.build_bin_path(lib_name, binary_dir=self.binary_dir)
         else:
             lib_path = infra.path.build_lib_path(
                 lib_name,
@@ -340,6 +353,11 @@ class Node:
         self.host_data_transparent_statement_path = host_data_transparent_statement_path
         self.certificate_validity_days = kwargs.get("initial_node_cert_validity_days")
         self.election_timeout_ms = kwargs.get("election_timeout_ms")
+        interface = self.host.node_to_node_tls_interface
+        if interface is not None:
+            kwargs["node_to_node_tls_interface"] = (
+                infra.interfaces.NodeToNodeInterface.to_json(interface)
+            )
         self.remote = infra.remote.CCFRemote(
             start_type,
             lib_path,
@@ -457,10 +475,13 @@ class Node:
                 node_address_file = os.path.join(
                     self.common_dir, self.remote.node_address_file
                 )
-                self._resolve_address(
-                    node_address_file,
-                    {infra.interfaces.NODE_TO_NODE_INTERFACE_NAME: self.n2n_interface},
-                )
+                node_interfaces = {
+                    infra.interfaces.NODE_TO_NODE_INTERFACE_NAME: self.n2n_interface
+                }
+                tls_interface = self.host.node_to_node_tls_interface
+                if tls_interface is not None:
+                    node_interfaces["node_to_node_tls_interface"] = tls_interface
+                self._resolve_address(node_address_file, node_interfaces)
 
             if self.remote.rpc_addresses_file is not None:
                 rpc_address_file = os.path.join(
@@ -561,16 +582,6 @@ class Node:
         tx = ledger.get_transaction(seqno)
         return tx.get_public_domain().get_tables()
 
-    def get_ledger_public_state_at(self, seqno):
-        if not self.is_stopped():
-            LOG.warning(
-                "Parsing ledger files directly from live node {}",
-                self.local_node_id,
-            )
-        ledger = ccf.ledger.Ledger(self.remote.ledger_paths())
-        assert ledger.last_committed_chunk_range[1] >= seqno
-        return ledger.get_latest_public_state()
-
     def wait_for_ledger_chunk(self, seqno, timeout=5):
         end_time = time.time() + timeout
         with self.client(
@@ -603,6 +614,22 @@ class Node:
             f"node {self.local_node_id} after {timeout}s"
         )
 
+    def _get_local_ledger_start_seqno(self):
+        with self.client() as c:
+            # Recovery input may not be locally served, even after a startup snapshot.
+            if self.remote.start_type == infra.remote.StartType.recover:
+                r = c.get("/node/network")
+                assert r.status_code == http.HTTPStatus.OK, r
+                return TxID.from_str(r.body.json()["current_service_create_txid"]).seqno
+
+            r = c.get("/node/state")
+            assert r.status_code == http.HTTPStatus.OK, r
+            startup_seqno = r.body.json()["startup_seqno"]
+            if startup_seqno != 0:
+                return startup_seqno + 1
+
+            return 1
+
     def _download_ledger(
         self,
         ledger_dir,
@@ -610,6 +637,7 @@ class Node:
         timeout=5,
         local_only=False,
         start_seqno=None,
+        include_committed_prefix=False,
     ):
         ledger_paths = []
 
@@ -617,7 +645,12 @@ class Node:
             chunk_name = os.path.basename(
                 response.headers["x-ms-ccf-ledger-chunk-name"]
             )
-            start_seqno, end_seqno = ccf.ledger.range_from_filename(chunk_name)
+            start_seqno, end_seqno = ccf.ledger.range_from_filename(
+                chunk_name
+                # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+                .removesuffix(COMMITTED_PREFIX_FILE_SUFFIX)
+                # END SDK 7.0.18 compatibility.
+            )
             assert (
                 end_seqno is not None and start_seqno <= requested_seqno <= end_seqno
             ), f"Ledger chunk {chunk_name} does not cover seqno {requested_seqno}"
@@ -625,16 +658,27 @@ class Node:
             chunk_path = os.path.join(ledger_dir, chunk_name)
             with open(chunk_path, "wb") as chunk_file:
                 chunk_file.write(response.body.data())
+            # A canonical chunk may replace prefixes downloaded before its
+            # promotion. Keep only the new, complete representation.
+            while (
+                ledger_paths
+                and ledger_paths[-1].endswith(COMMITTED_PREFIX_FILE_SUFFIX)
+                and ccf.ledger.range_from_filename(
+                    ledger_paths[-1]
+                    # BEGIN SDK 7.0.18 compatibility (remove for 7.0.19).
+                    .removesuffix(COMMITTED_PREFIX_FILE_SUFFIX)
+                    # END SDK 7.0.18 compatibility.
+                )[0]
+                >= start_seqno
+            ):
+                ledger_paths.pop()
             ledger_paths.append(chunk_path)
             return end_seqno
 
         if start_seqno is not None:
             next_seqno = start_seqno
         elif local_only:
-            with self.client() as c:
-                r = c.get("/node/state")
-                assert r.status_code == http.HTTPStatus.OK, r
-                next_seqno = max(1, r.body.json()["startup_seqno"] + 1)
+            next_seqno = self._get_local_ledger_start_seqno()
         else:
             next_seqno = 1
         end_time = time.time() + timeout
@@ -644,9 +688,12 @@ class Node:
         ) as c:
 
             def get_chunk(seqno, allow_redirects):
+                locator = f"/node/ledger_chunk?since={seqno}"
+                if include_committed_prefix:
+                    locator += "&include_committed_prefix=true"
                 try:
                     return c.get(
-                        f"/node/ledger_chunk?since={seqno}",
+                        locator,
                         allow_redirects=allow_redirects,
                     )
                 except (
@@ -663,7 +710,11 @@ class Node:
                 if (
                     local_only
                     and r is not None
-                    and r.status_code == http.HTTPStatus.PERMANENT_REDIRECT
+                    and r.status_code
+                    in (
+                        http.HTTPStatus.PERMANENT_REDIRECT,
+                        http.HTTPStatus.TEMPORARY_REDIRECT,
+                    )
                 ):
                     chunk_url = urllib.parse.urlparse(r.headers["Location"])
                     if chunk_url.query:
@@ -717,6 +768,7 @@ class Node:
         timeout=5,
         local_only=False,
         start_seqno=None,
+        include_committed_prefix=False,
     ):
         with tempfile.TemporaryDirectory(
             prefix=f"{self.local_node_id}.ledger.downloaded.",
@@ -728,6 +780,7 @@ class Node:
                 timeout=timeout,
                 local_only=local_only,
                 start_seqno=start_seqno,
+                include_committed_prefix=include_committed_prefix,
             )
 
     @contextmanager
@@ -863,6 +916,59 @@ class Node:
                     infra.path.copy_dir(os.path.join(ro_dir, f), committed_ledger_dir)
 
         return current_ledger_dir, [committed_ledger_dir]
+
+    def get_snapshots(self, *, include_read_only=False) -> list[str]:
+        """List committed snapshot paths on this node, ordered by snapshot seqno.
+
+        Paths are node-owned: copy them before modifying them or relying on them
+        surviving cleanup. Read-only startup snapshots are excluded by default.
+        """
+        directories = [self.remote.snapshots_dir_name]
+        if include_read_only and self.remote.read_only_snapshots_dir_name is not None:
+            directories.append(self.remote.read_only_snapshots_dir_name)
+
+        snapshots = []
+        for directory in directories:
+            path = os.path.join(self.remote.remote.root, directory)
+            try:
+                with os.scandir(path) as entries:
+                    snapshots.extend(
+                        entry.path
+                        for entry in entries
+                        if entry.name.startswith("snapshot_")
+                        and ccf.ledger.is_snapshot_file_committed(entry.name)
+                        and entry.is_file()
+                    )
+            except FileNotFoundError:
+                LOG.debug(f"Snapshot directory does not exist yet: {path}")
+
+        return sorted(snapshots, key=ccf.ledger.snapshot_index_from_filename)
+
+    def wait_for_snapshot(self, target_seqno, timeout=20) -> str:
+        """Wait for a committed snapshot in this node's writable directory.
+
+        The snapshot state must include target_seqno. This does not emit
+        transactions, trigger snapshots, or copy files.
+        """
+        LOG.info(
+            f"Waiting for node {self.local_node_id} snapshot including seqno {target_seqno}"
+        )
+        end_time = time.monotonic() + timeout
+        while True:
+            snapshots = self.get_snapshots()
+            for snapshot in snapshots:
+                if ccf.ledger.snapshot_index_from_filename(snapshot)[0] >= target_seqno:
+                    LOG.info(f"Found committed snapshot {snapshot}")
+                    return snapshot
+
+            remaining = end_time - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Could not find committed snapshot on node {self.local_node_id} "
+                    f"including seqno {target_seqno} after {timeout}s; "
+                    f"snapshot files: {snapshots}"
+                )
+            time.sleep(min(0.1, remaining))
 
     def get_committed_snapshots(self, pre_condition_func=lambda src_dir, _: True):
         (
@@ -1082,7 +1188,7 @@ class Node:
         if ignore_proposal_valid_from or self.certificate_valid_from is None:
             # If the node certificate has not been renewed, assume that certificate has
             # been issued within this test run
-            expected_valid_from = datetime.now(timezone.utc) - timedelta(hours=1)
+            expected_valid_from = datetime.now(UTC) - timedelta(hours=1)
             if valid_from < expected_valid_from:
                 raise ValueError(
                     f'Node {self.local_node_id} certificate is too old: valid from "{valid_from}" older than expected "{expected_valid_from}"'

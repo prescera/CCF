@@ -2,18 +2,18 @@
   "network": {
     "node_to_node_interface": {
       "bind_address": "0.0.0.0:8001",
-      "published_address": "10.43.22.61:8001"
+      "published_address": "<node-0-ip>:8001"
     },
     "rpc_interfaces": {
       "main": {
         "bind_address": "0.0.0.0:8000",
-        "published_address": "10.43.22.61:8000"
+        "published_address": "<node-0-ip>:8000"
       }
     }
   },
   "node_certificate": {
     "subject_alt_names": [
-      "iPAddress:10.43.22.61",
+      "iPAddress:<node-0-ip>",
       "iPAddress:127.0.0.1",
       "dNSName:localhost"
     ]
@@ -45,7 +45,7 @@
         }
       ],
       "cose_signatures": {
-        "issuer": "10.43.22.61:8000",
+        "issuer": "<node-0-ip>:8000",
         "subject": "ccf.signature.v1"
       }
     }

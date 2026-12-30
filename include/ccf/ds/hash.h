@@ -6,7 +6,7 @@
 
 #include <array>
 #include <cstdint>
-#include <small_vector/SmallVector.h>
+#include <functional>
 #include <string_view>
 #include <vector>
 
@@ -85,6 +85,7 @@ namespace std
   };
 
 }
+
 // NOLINTEND(cert-dcl58-cpp)
 
 namespace ccf::ds
